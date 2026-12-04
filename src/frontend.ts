@@ -8,7 +8,7 @@
 import type { SpindleFrontendContext } from 'lumiverse-spindle-types';
 import { ModelAssets } from './frontend/assets';
 import { placeAvatarLayers } from './frontend/columns';
-import { applyTapMotions, suggestAreaMotion } from './frontend/hit-areas';
+import { applyPoseGuesses, applyTapMotions, suggestAreaMotion } from './frontend/hit-areas';
 import { Stage, type ModelDescription } from './frontend/stage';
 import { SettingsUI, UI_CSS, type UIController } from './frontend/ui';
 import { tusUpload } from './frontend/tus';
@@ -114,6 +114,10 @@ export function setup(ctx: SpindleFrontendContext) {
       }
       ensureModelSettingsShape(modelSettings, description?.hitAreas ?? []);
     }
+    // Models with several idle poses (from games): their taps' poses, switches and unnamed tap motions, guessed once.
+    if (description?.analysis && applyPoseGuesses(modelSettings, description.hitAreas, description.analysis) > 0) {
+      saveDebounced();
+    }
     return modelSettings;
   };
 
@@ -124,6 +128,7 @@ export function setup(ctx: SpindleFrontendContext) {
     getModelSettings: getOrCreateModelSettings,
     saveSettingsDebounced: saveDebounced,
     layoutChanged: () => ui.layoutChanged(),
+    descriptionChanged: (modelId) => ui.modelDescribed(modelId),
     showContextMenu: async (x, y, items) =>
       (await ctx.ui.showContextMenu({ position: { x, y }, items })).selectedKey ?? null,
     assets,

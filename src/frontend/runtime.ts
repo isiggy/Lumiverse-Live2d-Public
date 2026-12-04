@@ -23,6 +23,16 @@ declare global {
 let runtimePromise: Promise<any> | null = null;
 
 /**
+ * Memory the Cubism 4 core starts with. Its default is 16 MB, and when models
+ * need more it grows, but every model already loaded keeps reading and writing
+ * its old copy: it stops animating, and parameter changes (poses, switches)
+ * never show. A big model from a game (a 6 MB .moc3) takes about 10 MB, and the
+ * settings tab loads a second copy to describe it, so start with room for a
+ * group chat of them.
+ */
+const CUBISM_MEMORY_BYTES = 128 * 1024 * 1024;
+
+/**
  * pixi-live2d-display's Cubism 4 renderer keeps its shader programs in one
  * global (the framework's CubismShader_WebGL singleton, `pe` in this build),
  * compiled for the WebGL context the latest model was set up in. The stage
@@ -83,6 +93,7 @@ export function ensureLive2DRuntime(): Promise<any> {
     runtimePromise = (async () => {
       if (window.PIXI?.live2d?.Live2DModel) return window.PIXI;
       await injectScript(cubismCoreSrc, 'cubism4-core');
+      window.Live2DCubismCore?.Memory?.initializeAmountOfMemory?.(CUBISM_MEMORY_BYTES);
       await injectScript(cubism2Src, 'cubism2-core');
       if (!window.PIXI) await injectScript(pixiSrc, 'pixi');
       await injectScript(patchDisplay(displaySrc), 'pixi-live2d-display');

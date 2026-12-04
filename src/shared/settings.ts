@@ -78,6 +78,15 @@ export interface StarterAnimation extends AnimationMapping {
 
 export interface ClickAnimation extends AnimationMapping {
   message: string; // user message to send on click ('' = none)
+  /**
+   * The idle motion to stay in once the tap's motion is done ('none': no
+   * change). Models from games have several idle poses, each with its own hit
+   * areas, and a tap moves the model into another one. Picking the model's
+   * own idle (or the looping default) goes back to it. Unset until guessed.
+   */
+  pose?: string;
+  /** A parameter that the tap steps to its next whole-number value ('none': none), such as a hairstyle switch. */
+  param?: string;
 }
 
 /**
@@ -114,6 +123,8 @@ export interface ModelSettings {
   custom_hit_areas: CustomHitArea[];
   /** Outline the hit areas on the model. */
   show_hit_areas: boolean;
+  /** Parameters taps have switched away from their default (hit area "Switches"), held over every motion. */
+  switch_values: Record<string, number>;
   classify_mapping: Record<string, AnimationMapping>;
 }
 
@@ -228,6 +239,7 @@ export function defaultModelSettings(hitAreaNames: string[] = []): ModelSettings
     hit_areas: {},
     custom_hit_areas: [],
     show_hit_areas: false,
+    switch_values: {},
     classify_mapping: {},
   };
   for (const label of CLASSIFY_EXPRESSIONS) {
@@ -302,6 +314,7 @@ export function normalizeModelSettings(raw: unknown, hitAreaNames: string[] = []
     animation_click: { ...base.animation_click, ...(value.animation_click ?? {}) },
     hit_areas: { ...base.hit_areas, ...(value.hit_areas ?? {}) },
     custom_hit_areas: sanitizeCustomHitAreas(value.custom_hit_areas),
+    switch_values: sanitizeSwitchValues(value.switch_values),
     classify_mapping: { ...base.classify_mapping, ...(value.classify_mapping ?? {}) },
   };
   return out;
@@ -335,7 +348,8 @@ export function sanitizeModelSettings(raw: unknown): Partial<ModelSettings> {
     );
   if (out.cursor_param) out.cursor_param = strings(out.cursor_param);
   if (out.classify_mapping) out.classify_mapping = mappings(out.classify_mapping, {});
-  if (out.hit_areas) out.hit_areas = mappings(out.hit_areas, { message: '' });
+  if (out.hit_areas) out.hit_areas = mappings(out.hit_areas, { message: '', pose: 'none', param: 'none' });
+  if (out.switch_values) out.switch_values = sanitizeSwitchValues(out.switch_values);
   if (out.custom_hit_areas) out.custom_hit_areas = sanitizeCustomHitAreas(out.custom_hit_areas);
   for (const key of ['animation_starter', 'animation_default', 'animation_click'] as const) {
     if (out[key]) out[key] = pickTyped(out[key], base[key] as Record<string, unknown>);
@@ -369,6 +383,14 @@ export function sanitizeCustomHitAreas(raw: unknown): CustomHitArea[] {
     out.push({ name, x, y, width: Math.min(width, 1 - x), height: Math.min(height, 1 - y) });
   }
   return out;
+}
+
+/** Switched parameters: finite numbers by parameter id. */
+export function sanitizeSwitchValues(raw: unknown): Record<string, number> {
+  if (!isPlainObject(raw)) return {};
+  return Object.fromEntries(
+    Object.entries(raw).filter(([id, value]) => id && typeof value === 'number' && Number.isFinite(value)),
+  ) as Record<string, number>;
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {

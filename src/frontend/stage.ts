@@ -34,6 +34,7 @@ import {
   sameStack,
 } from './columns';
 import { type HitAreaDef, detectHitAreaMeshes, hitAreaDefsFromBundle, tappedArea } from './hit-areas';
+import { type PoseAnalysis, type RawCore, analyzePoses, parseMotion } from './poses';
 import { ensureLive2DRuntime } from './runtime';
 import { squareThumbnail, THUMBNAIL_RENDER_PIXELS } from './thumbnail';
 import {
@@ -100,6 +101,8 @@ export interface ModelDescription {
   parameterIds: string[];
   /** The model's canvas size in model units, known once it has been instantiated. */
   size?: { width: number; height: number };
+  /** Its idle poses, the hit areas each brings and guesses for their taps (poses.ts); known shortly after it loads. */
+  analysis?: PoseAnalysis;
 }
 
 export interface StageDeps {
@@ -119,6 +122,8 @@ export interface StageDeps {
   saveSettingsDebounced(): void;
   /** The stage changed a model's position itself (a drag). */
   layoutChanged(): void;
+  /** A model's description gained what was read from its motions (poses and their hit areas). */
+  descriptionChanged(modelId: string): void;
   /** Show the app's context menu at a viewport point; resolves to the chosen item's key, or null. */
   showContextMenu(x: number, y: number, items: MenuItem[]): Promise<string | null>;
   assets: ModelAssets;
@@ -160,12 +165,18 @@ interface LoadedEntry {
   loopingMotion: string | null;
   starterTimer: number | null;
   thumbnailTimer: number | null;
-  /** Hit areas from the model file. */
+  /** Hit areas from the model file, or found among its art meshes (in any of its poses). */
   hitAreaDefs: HitAreaDef[];
+  /** The idle motion a tap left the model in ("Then stay in"), looped instead of its own; null for its own. */
+  pose: string | null;
+  /** Reading the model's poses and the hit areas they bring; settled once done. */
+  analysis: Promise<void>;
   /** Outlines and labels of the hit areas, a child of the model; null until first shown. */
   areaFrames: { container: any; graphics: any; labels: Map<string, any> } | null;
   /** The hit area last tapped, highlighted for a moment while hit areas are shown. */
   flash: { name: string; until: number } | null;
+  /** When the outlined areas' centers were last written to the canvas (data-live2d-areas). */
+  areasNotedAt: number;
 }
 
 /** A hit area under a point: its name, what a tap on it plays, and its size (to prefer the smallest). */
@@ -277,6 +288,52 @@ function hitAreaDefsFor(model: any, json: any, cubism: 2 | 4): HitAreaDef[] {
   return defs;
 }
 
+/** A file of a model's bundle, by its path in the model file, as JSON. */
+function bundleJsonReader(bundle: ModelBundle): (file: string) => Promise<unknown> {
+  const baseDir = dirname(bundle.settingsFile);
+  const lowerCaseIndex = new Map<string, string>();
+  for (const path of bundle.files.keys()) lowerCaseIndex.set(path.toLowerCase(), path);
+  return async (file: string) => {
+    // Once the model is instantiated, its file names have been swapped for the files' object URLs.
+    if (file.startsWith('blob:')) return (await fetch(file)).json();
+    const resolved = normalizePath(baseDir ? `${baseDir}/${file}` : file);
+    const actual = bundle.files.has(resolved) ? resolved : lowerCaseIndex.get(resolved.toLowerCase());
+    const blob = actual === undefined ? undefined : bundle.files.get(actual);
+    return blob ? JSON.parse(await blob.text()) : null;
+  };
+}
+
+/**
+ * Read a loaded model's poses (poses.ts) when its hit areas are found among
+ * its art meshes, and add the hit areas that only show in other poses to
+ * `defs`. Null for models whose file lists its hit areas, Cubism 2 models and
+ * models with no such meshes.
+ */
+async function analyzeModel(
+  model: any,
+  bundle: ModelBundle,
+  json: any,
+  motions: Record<string, string[]>,
+  defs: HitAreaDef[],
+): Promise<PoseAnalysis | null> {
+  const core = rawCore(model);
+  if (!core || bundle.cubism !== 4 || hitAreaDefsFromBundle(json, 4).length > 0) return null;
+  if (detectHitAreaMeshes(core.drawables.ids).length === 0) return null;
+  const analysis = await analyzePoses({
+    core,
+    update: () => model.internalModel.coreModel.update(),
+    // The model file's own motion paths: instantiating the model swapped the ones in `json` for object URLs.
+    motions,
+    readMotion: bundleJsonReader(bundle),
+    visible: (id) => drawableShown(model, id),
+    baseAreas: defs.map((def) => def.name),
+  });
+  for (const area of Object.keys(analysis.areaPoses)) {
+    if (!defs.some((def) => def.name === area)) defs.push({ name: area, drawableId: area, detected: true });
+  }
+  return analysis;
+}
+
 function describeHitAreas(defs: HitAreaDef[]): Pick<ModelDescription, 'hitAreas' | 'hitAreasDetected'> {
   return {
     hitAreas: [...new Set(defs.map((def) => def.name))],
@@ -285,7 +342,46 @@ function describeHitAreas(defs: HitAreaDef[]): Pick<ModelDescription, 'hitAreas'
 }
 
 function isEmptyMapping(mapping: ClickAnimation | undefined): boolean {
-  return !mapping || (mapping.expression === 'none' && mapping.motion === 'none' && !mapping.message);
+  return (
+    !mapping ||
+    (mapping.expression === 'none' &&
+      mapping.motion === 'none' &&
+      !mapping.message &&
+      (mapping.pose ?? 'none') === 'none' &&
+      (mapping.param ?? 'none') === 'none')
+  );
+}
+
+/** The Cubism 3+ core under a loaded model; null for Cubism 2 models. */
+function rawCore(model: any): RawCore | null {
+  const core = model?.internalModel?.coreModel?._model;
+  return core?.parameters?.ids && core?.drawables?.vertexPositions ? (core as RawCore) : null;
+}
+
+/** Is a drawable on the model's canvas and drawn, as the model is posed now? */
+function drawableShown(model: any, drawableId: string): boolean {
+  const rect = drawableRect(model, drawableId);
+  if (!rect || rect.width <= 0 || rect.height <= 0) return false;
+  const { width, height } = modelSize(model);
+  if (rect.x >= width || rect.y >= height || rect.x + rect.width <= 0 || rect.y + rect.height <= 0) return false;
+  const core = rawCore(model);
+  if (!core) return true;
+  const index = core.drawables.ids.indexOf(drawableId);
+  return index < 0 || (core.drawables.opacities[index] ?? 1) > 0.01;
+}
+
+/**
+ * pixi-live2d-display idles with the group named "Idle" (Cubism 3+) or "idle"
+ * (Cubism 2) only; a model whose group is spelled otherwise ("idle" in a
+ * Cubism 3 model, as in Azur Lane's) never idles. Use the group it has.
+ */
+function matchIdleGroup(model: any): void {
+  const manager = model?.internalModel?.motionManager;
+  const wanted = manager?.groups?.idle;
+  const definitions = manager?.definitions ?? {};
+  if (typeof wanted !== 'string' || definitions[wanted]) return;
+  const match = Object.keys(definitions).find((group) => group.toLowerCase() === wanted.toLowerCase());
+  if (match) manager.groups.idle = match;
 }
 
 export function describeFromBundle(bundleJson: any, cubism: 2 | 4): Omit<ModelDescription, 'parameterIds'> {
@@ -330,6 +426,12 @@ export class Stage {
   private stack: Stacked[] = [];
   private readonly sharedColumns: SharedColumns;
   private loadToken = 0;
+  /** A model was set up after the Cubism core's memory grew under the models already on stage (see coreMemoryGrew). */
+  private memoryGrew = false;
+  /** Reloads in a row because of that; capped so a stage that keeps growing can't reload forever. */
+  private memoryReloads = 0;
+  /** The Cubism core's memory as the latest model set up sees it; older models on another copy are stale. */
+  private coreHeap: ArrayBufferLike | null = null;
   private ticker: number | null = null;
   private resizeObserver: ResizeObserver | null = null;
   private previousInteraction = { characterId: '', message: '' };
@@ -540,6 +642,18 @@ export class Stage {
       }),
     );
 
+    // The core's memory grew while these models were set up, under the ones set up first: set them all up again.
+    if (token === this.loadToken && this.memoryGrew) {
+      this.memoryGrew = false;
+      if (this.memoryReloads++ < 2) {
+        this.deps.log('The Live2D core needed more memory; reloading the models so they keep animating.');
+        void this.reload();
+        return;
+      }
+    } else if (token === this.loadToken) {
+      this.memoryReloads = 0;
+    }
+
     if (token === this.loadToken && this.loaded.length > 0 && this.ticker === null) {
       this.ticker = window.setInterval(() => this.tick(), 100);
     }
@@ -601,6 +715,7 @@ export class Stage {
       return;
     }
 
+    matchIdleGroup(model);
     const parameterIds: string[] = model.internalModel.coreModel?._model?.parameters?.ids ?? [];
     const hitAreaDefs = hitAreaDefsFor(model, json, bundle.cubism);
     const description: ModelDescription = {
@@ -636,9 +751,16 @@ export class Stage {
       starterTimer: null,
       thumbnailTimer: null,
       hitAreaDefs,
+      pose: null,
+      analysis: Promise.resolve(),
       areaFrames: null,
       flash: null,
+      areasNotedAt: 0,
     };
+    entry.analysis = this.readPoses(entry, bundle, json, description);
+    // Switched parameters (hit area "Switches") hold over whatever the motions set.
+    model.internalModel.on('beforeModelUpdate', () => this.holdSwitches(entry));
+    entry.canvas.dataset.live2dSwitches = JSON.stringify(modelSettings.switch_values ?? {});
     // Owned by the stage from here on, so teardown frees it.
     this.loaded.push(entry);
     app.ticker.add(() => this.drawAreaFrames(entry));
@@ -775,7 +897,30 @@ export class Stage {
       // Some models reject the patched eye-offset path; retry with defaults.
       model = await PIXI.live2d.Live2DModel.from(settings, { autoInteract: false });
     }
+    if (this.coreMemoryGrew(model)) this.memoryGrew = true;
+    this.coreHeap = rawCore(model)?.parameters.values.buffer ?? this.coreHeap;
     return { model, objectUrls };
+  }
+
+  /**
+   * Whether the Cubism 3+ core's memory has grown under the models on stage:
+   * a model set up since works on the new memory, while the older ones keep
+   * reading and writing a copy of the old memory, so they freeze (no
+   * animation, no poses, no switches). `model` is the one just set up.
+   */
+  private coreMemoryGrew(model: any): boolean {
+    const heap = rawCore(model)?.parameters.values.buffer;
+    if (!heap) return false;
+    return this.loaded.some((entry) => {
+      const other = rawCore(entry.model)?.parameters.values.buffer;
+      return !!other && other !== heap;
+    });
+  }
+
+  /** A model set up before the core's memory last grew: what it reads and writes no longer reaches the core. */
+  private isStale(model: any): boolean {
+    const heap = rawCore(model)?.parameters.values.buffer;
+    return !!heap && !!this.coreHeap && heap !== this.coreHeap;
   }
 
   /** First-load detection of mouth + cursor parameters, mirroring the ST extension. */
@@ -803,6 +948,97 @@ export class Stage {
     if (changed) this.deps.saveSettingsDebounced();
   }
 
+  /**
+   * Read a model's poses once it's on stage (poses.ts): the hit areas other
+   * poses bring join its hit areas, and their taps' guessed motions, poses and
+   * switches fill in its settings where nothing is set yet.
+   */
+  private async readPoses(entry: LoadedEntry, bundle: ModelBundle, json: any, description: ModelDescription): Promise<void> {
+    let analysis: PoseAnalysis | null = null;
+    try {
+      analysis = await analyzeModel(entry.model, bundle, json, description.motions, entry.hitAreaDefs);
+    } catch (error) {
+      this.deps.log(`Reading the model's poses failed: ${String(error)}`);
+    }
+    if (analysis) {
+      const extra = Object.keys(analysis.areaPoses).filter((area) => !description.hitAreas.includes(area));
+      this.deps.log(
+        `Poses: ${analysis.poses.length}, hit areas at load: ${description.hitAreas.length}, only in other poses: ${extra.length}, ` +
+          `tap poses: ${Object.keys(analysis.tapPoses).length}, switches: ${JSON.stringify(analysis.areaSwitches)}`,
+      );
+    }
+    // Measured on a frozen copy of the model (the core's memory grew meanwhile), it's wrong; the reload reads it again.
+    if (!analysis || !this.loaded.includes(entry) || this.isStale(entry.model)) return;
+    const record = this.deps.getModelRecord(entry.modelId);
+    const next: ModelDescription = { ...description, ...describeHitAreas(entry.hitAreaDefs), analysis };
+    if (record) this.descriptionCache.set(`${record.id}@${record.version}`, next);
+    this.deps.getModelSettings(entry.characterId, entry.modelId, next);
+    this.deps.descriptionChanged(entry.modelId);
+  }
+
+  /** Set the switched parameters (hit area "Switches") over what the motions set, every frame. */
+  private holdSwitches(entry: LoadedEntry): void {
+    const values = this.storedSettings(entry)?.switch_values;
+    if (!values) return;
+    const core = entry.model?.internalModel?.coreModel;
+    if (!core) return;
+    for (const id in values) {
+      const value = values[id]!;
+      if (typeof core.setParameterValueById === 'function') core.setParameterValueById(id, value);
+      else if (typeof core.setParamFloat === 'function') core.setParamFloat(id, value);
+    }
+  }
+
+  /**
+   * Step a switch parameter to its next whole-number value, back to its
+   * lowest after its highest, and keep it there (stored per model).
+   */
+  private stepSwitch(entry: LoadedEntry, id: string): void {
+    const settings = this.settingsFor(entry);
+    const core = rawCore(entry.model);
+    let min = 0;
+    let max = 1;
+    let fallback = 0;
+    if (core) {
+      const index = core.parameters.ids.indexOf(id);
+      if (index < 0) {
+        this.deps.log(`Switch "${id}": the model has no such parameter.`);
+        return;
+      }
+      min = Math.ceil(core.parameters.minimumValues[index]!);
+      max = Math.floor(core.parameters.maximumValues[index]!);
+      fallback = core.parameters.defaultValues[index]!;
+    }
+    const current = Math.round(settings.switch_values[id] ?? fallback);
+    const next = current + 1 > max || current < min ? min : current + 1;
+    if (next === fallback) delete settings.switch_values[id];
+    else settings.switch_values[id] = next;
+    this.deps.saveSettingsDebounced();
+    entry.canvas.dataset.live2dSwitches = JSON.stringify(settings.switch_values);
+  }
+
+  /**
+   * Keep the model in an idle pose once what's playing is done ("Then: …").
+   * The model's own idle group, or the looping default animation, takes it
+   * back to normal (the looping default, if one is set).
+   */
+  private enterPose(entry: LoadedEntry, pose: string): void {
+    const def = this.storedSettings(entry)?.animation_default;
+    const group = parseMotion(pose).group;
+    const home = group === entry.idleGroup || (def?.loop && def.motion !== 'none' && group === parseMotion(def.motion).group);
+    entry.pose = home ? null : pose;
+    // For tests and debugging: the pose the model is held in ('' for its own idle).
+    entry.canvas.dataset.live2dPose = entry.pose ?? '';
+  }
+
+  /** Back to the model's own idle pose, if a tap left it in another. */
+  resetPose(characterId: string): void {
+    const entry = this.entryFor(characterId);
+    if (!entry || entry.pose === null) return;
+    entry.pose = null;
+    entry.canvas.dataset.live2dPose = '';
+  }
+
   getDescription(characterId: string): ModelDescription | null {
     const entry = this.entryFor(characterId);
     const record = entry ? this.deps.getModelRecord(entry.modelId) : undefined;
@@ -823,6 +1059,9 @@ export class Stage {
     // Reuse a live instance when it's the same model — no need to load twice.
     const live = this.loaded.find((entry) => entry.modelId === record.id);
     if (live) {
+      await live.analysis;
+      const again = this.descriptionCache.get(`${record.id}@${record.version}`);
+      if (again) return again;
       const parameterIds: string[] = live.model.internalModel.coreModel?._model?.parameters?.ids ?? [];
       const description = {
         ...partial,
@@ -837,11 +1076,33 @@ export class Stage {
     const { model, objectUrls } = await this.instantiate(PIXI, bundle, json, 45);
     const parameterIds: string[] = model.internalModel.coreModel?._model?.parameters?.ids ?? [];
     const size = modelSize(model);
-    const hitAreas = describeHitAreas(hitAreaDefsFor(model, json, bundle.cubism));
+    const defs = hitAreaDefsFor(model, json, bundle.cubism);
+    let analysis: PoseAnalysis | null = null;
+    try {
+      analysis = await analyzeModel(model, bundle, json, partial.motions, defs);
+    } catch (error) {
+      this.deps.log(`Reading the model's poses failed: ${String(error)}`);
+    }
+    // Measured on a frozen copy (the core's memory grew meanwhile): describe it without, and don't keep that.
+    const stale = this.isStale(model);
+    if (stale) analysis = null;
+    const hitAreas = describeHitAreas(defs);
     model.destroy(true, true, true);
     objectUrls.forEach((url) => URL.revokeObjectURL(url));
-    const description: ModelDescription = { ...partial, ...hitAreas, parameterIds: [...parameterIds].sort(), size };
-    this.descriptionCache.set(`${record.id}@${record.version}`, description);
+    // Setting up this copy grew the core's memory under the models on stage: set those up again.
+    if (this.memoryGrew) {
+      this.memoryGrew = false;
+      this.deps.log('The Live2D core needed more memory; reloading the models so they keep animating.');
+      void this.reload();
+    }
+    const description: ModelDescription = {
+      ...partial,
+      ...hitAreas,
+      parameterIds: [...parameterIds].sort(),
+      size,
+      ...(analysis ? { analysis } : {}),
+    };
+    if (!stale) this.descriptionCache.set(`${record.id}@${record.version}`, description);
     return description;
   }
 
@@ -1289,8 +1550,11 @@ export class Stage {
       }
     }
 
+    if (mapping.param && mapping.param !== 'none') this.stepSwitch(entry, mapping.param);
     if (mapping.expression !== 'none') await this.playExpression(entry.characterId, mapping.expression);
-    if (mapping.motion !== 'none') await this.playMotion(entry.characterId, mapping.motion);
+    const started = mapping.motion === 'none' || (await this.playMotion(entry.characterId, mapping.motion));
+    // A tap that leads into another pose leaves the model there (unless its motion didn't get to play).
+    if (started && mapping.pose && mapping.pose !== 'none' && this.loaded.includes(entry)) this.enterPose(entry, mapping.pose);
   }
 
   // ── Hit areas ─────────────────────────────────────────────────────────────
@@ -1336,7 +1600,11 @@ export class Stage {
         else hits.push({ name, mapping, size });
       };
       for (const area of modelSettings.custom_hit_areas ?? []) consider(area.name, this.customAreaRect(entry, area));
-      for (const def of entry.hitAreaDefs) consider(def.name, this.modelAreaRect(entry, def));
+      for (const def of entry.hitAreaDefs) {
+        // Areas found among the art meshes count only while they're on the canvas: each pose shows its own.
+        if (def.detected && !drawableShown(entry.model, def.drawableId)) continue;
+        consider(def.name, this.modelAreaRect(entry, def));
+      }
     } catch {
       /* model destroyed or mid-reload */
     }
@@ -1483,7 +1751,13 @@ export class Stage {
       const now = performance.now();
       const flash = entry.flash && entry.flash.until > now ? entry.flash.name : null;
       const seen = new Set<string>();
+      // For tests and debugging: where each outlined area's center is on the canvas (CSS px), twice a second.
+      const centers: Record<string, [number, number]> | null = now - entry.areasNotedAt > 500 ? {} : null;
       const outline = (name: string, rect: LocalRect, color: number) => {
+        if (centers) {
+          const point = entry.model.toGlobal(new PIXI.Point(rect.x + rect.width / 2, rect.y + rect.height / 2));
+          centers[name] = [Math.round(point.x), Math.round(point.y)];
+        }
         const mapped = !isEmptyMapping(settings.hit_areas?.[name]);
         graphics.lineStyle(2 * pixel, color, mapped ? 1 : 0.6);
         graphics.beginFill(color, name === flash ? 0.4 : 0.12);
@@ -1507,6 +1781,7 @@ export class Stage {
         seen.add(name);
       };
       for (const def of entry.hitAreaDefs) {
+        if (def.detected && !drawableShown(entry.model, def.drawableId)) continue;
         const rect = this.modelAreaRect(entry, def);
         if (rect) outline(def.name, rect, MODEL_AREA_COLOR);
       }
@@ -1522,6 +1797,10 @@ export class Stage {
           Math.abs(press.current.y - press.start.y),
         );
         graphics.endFill();
+      }
+      if (centers) {
+        entry.areasNotedAt = now;
+        entry.canvas.dataset.live2dAreas = JSON.stringify(centers);
       }
       for (const [name, label] of frames.labels) {
         if (seen.has(name)) continue;
@@ -1566,7 +1845,7 @@ export class Stage {
     const mapping = this.deps.getSettings().characterModelsSettings[entry.characterId]?.[entry.modelId]?.animation_default;
     const loop = mapping?.loop === true;
 
-    const motion = loop && mapping.motion !== 'none' ? mapping.motion : null;
+    const motion = entry.pose ?? (loop && mapping.motion !== 'none' ? mapping.motion : null);
     if (motion !== entry.loopingMotion) {
       if (motion) {
         const [group = motion, id] = motion.split('_id=');
@@ -1583,7 +1862,7 @@ export class Stage {
       if (manager.state.currentPriority <= MOTION_PRIORITY_IDLE) manager.stopAllMotions();
     }
 
-    if (!loop || mapping.expression === 'none' || entry.expression === mapping.expression) return;
+    if (!loop || entry.pose !== null || mapping.expression === 'none' || entry.expression === mapping.expression) return;
     const state = manager.state;
     if (Math.max(state.currentPriority, state.reservePriority) > MOTION_PRIORITY_IDLE) return;
     if (performance.now() - entry.expressionAt < EXPRESSION_HOLD_MS) return;
@@ -1622,25 +1901,28 @@ export class Stage {
     }
   }
 
-  async playMotion(characterId: string, motion: string, force = false): Promise<void> {
+  /** Play a motion; resolves to whether it started (another motion of the same priority can be in the way). */
+  async playMotion(characterId: string, motion: string, force = false): Promise<boolean> {
     if (tappedArea(motion) !== null) motion = this.expandTap(characterId, { expression: 'none', motion }).motion;
-    if (!this.entryFor(characterId) || motion === 'none') return;
+    if (!this.entryFor(characterId) || motion === 'none') return false;
     if (force || this.deps.getSettings().global.force_animation) {
       await this.reload();
     }
     const entry = this.entryFor(characterId);
-    if (!entry) return;
+    if (!entry) return false;
     const split = motion.split('_id=');
     const group = split[0] ?? motion;
     const id = split[1];
     try {
-      if (id === undefined || id === 'random') await entry.model.motion(group);
-      else await entry.model.motion(group, Number(id));
+      const started =
+        id === undefined || id === 'random' ? await entry.model.motion(group) : await entry.model.motion(group, Number(id));
       entry.lastMotion = motion;
       // For tests and debugging: the last motion started.
       entry.canvas.dataset.live2dMotion = motion;
+      return started !== false;
     } catch (error) {
       this.deps.log(`Motion "${motion}" failed: ${String(error)}`);
+      return false;
     }
   }
 
