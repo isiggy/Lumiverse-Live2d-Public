@@ -30,6 +30,11 @@
 //                                 # taps through the empty chat reach the model, while a drag, a long
 //                                 # press, a message and the input don't; and an emotion set to a tap
 //                                 # plays that tap's motion
+//   lumiverse.sh e2e --poses --model yuanchou_3.zip  # for a model with idle poses (Azur Lane style):
+//                                 # the poses' hit areas and the guessed "Then stay in" and "Switches"
+//                                 # are in Model settings; a tap that leads into a pose keeps the model
+//                                 # there with that pose's hit areas; a switch tap steps its parameter
+//                                 # (and changes what's drawn), stays after a reload and wraps around
 //   (--model and --slow are handled by lumiverse.sh)
 
 import { createRequire } from 'node:module';
@@ -47,6 +52,7 @@ const stackOnly = process.argv.includes('--stack');
 const placeOnly = process.argv.includes('--place');
 const testHitAreas = process.argv.includes('--hit-areas');
 const testBackground = process.argv.includes('--background');
+const testPoses = process.argv.includes('--poses');
 // How long a model may take to appear: big models under swiftshader can take many minutes.
 const LOAD_TIMEOUT = Number(process.env.LUMI_LOAD_TIMEOUT_MS) || 180000;
 const lines = (value) => (value || '').split('\n').filter(Boolean);
@@ -1211,6 +1217,137 @@ async function hitAreaTest(freshBinding) {
   return { headCenter, center, chosenMotion };
 }
 
+/** What the model's canvas reports: its pose, switched parameters, last motion and the hit areas on show. */
+function canvasState() {
+  return page.evaluate(() => {
+    const canvas = document.querySelector('.live2d-avatars-canvas');
+    const rect = canvas.getBoundingClientRect();
+    const areas = JSON.parse(canvas.dataset.live2dAreas || '{}');
+    for (const name of Object.keys(areas)) areas[name] = [rect.left + areas[name][0], rect.top + areas[name][1]];
+    return {
+      pose: canvas.dataset.live2dPose ?? '',
+      switches: JSON.parse(canvas.dataset.live2dSwitches || '{}'),
+      motion: canvas.dataset.live2dMotion ?? '',
+      areas,
+    };
+  });
+}
+
+/** A screenshot of the stage around a point, for comparing what's drawn there. */
+async function clipAround(point, size, file) {
+  return page.screenshot({
+    path: file,
+    clip: { x: Math.max(0, point[0] - size / 2), y: Math.max(0, point[1] - size / 2), width: size, height: size },
+  });
+}
+
+async function posesTest() {
+  console.log('Poses and switches:');
+  await setBackgroundMode(false);
+  let section = await openHitAreas();
+  const show = section.locator('label:has-text("Show hit areas on the model") input');
+  if (!(await show.isChecked())) await show.click();
+  const rows = await section.locator('.l2d-mapping:has(span.l2d-mapping-name)').evaluateAll((nodes) =>
+    nodes.map((row) => ({
+      name: row.querySelector('span.l2d-mapping-name').textContent,
+      motion: row.querySelector('select[aria-label^="Motion for"]').value,
+      pose: row.querySelector('select[aria-label^="Then stay in for"]')?.value ?? 'none',
+      param: row.querySelector('select[aria-label^="Switch for"]')?.value ?? 'none',
+      shownIn: row.querySelector('.l2d-area-poses')?.textContent ?? '',
+    })),
+  );
+  const posesOf = (row) => (row.shownIn ? row.shownIn.replace(/^in /, '').split(', ') : []);
+  for (const row of rows) {
+    console.log(`  ${row.name} ${row.shownIn}: motion ${row.motion}, then ${row.pose}, switch ${row.param}`);
+  }
+  // An area of the model's first idle ("idle") whose tap leads into another pose.
+  const posed = rows.find((row) => row.pose !== 'none' && !/^idle_id/i.test(row.pose) && posesOf(row).includes('idle'));
+  const switcher = rows.find((row) => row.param !== 'none');
+  check(!!posed, `a hit area of the first pose leads into another pose (${posed?.name} → ${posed?.pose})`);
+  if (switcher) check(true, `a hit area switches a parameter (${switcher.name} → ${switcher.param})`);
+  else console.log('skip switches: none found in this model');
+  check(rows.some((row) => posesOf(row).length > 0 && !posesOf(row).includes('idle')), 'areas that only show in other poses are listed');
+  await section.locator('.l2d-mapping:has(span.l2d-mapping-name)').first().scrollIntoViewIfNeeded();
+  await page.screenshot({ path: `${OUT}/poses-1-settings.png` });
+  // Start from the first pose with nothing switched.
+  const undo = section.locator('button:text-is("Undo switches")');
+  if (await undo.count()) await undo.click();
+  if (!posed) return;
+
+  await reopenChat();
+  let state = await canvasState();
+  const firstAreas = Object.keys(state.areas).sort();
+  console.log(`  first pose areas: ${firstAreas.join(', ')}`);
+  check(state.pose === '' && firstAreas.includes(posed.name), `the model starts in its own idle with ${posed.name} on show`);
+  await page.screenshot({ path: `${OUT}/poses-2-first-pose.png` });
+
+  // A tap that leads into another pose.
+  const at = state.areas[posed.name];
+  check((await tapAt(at[0], at[1])) === posed.name, `a tap on ${posed.name} hits it`);
+  await page.waitForTimeout(500);
+  state = await canvasState();
+  check(state.pose === posed.pose, `the model is held in ${posed.pose} (${state.pose})`);
+  // Let the tap's motion finish and the pose's idle loop come round at least once.
+  await page.waitForTimeout(8000);
+  state = await canvasState();
+  const poseAreas = Object.keys(state.areas).sort();
+  console.log(`  ${posed.pose} areas: ${poseAreas.join(', ')}`);
+  check(state.pose === posed.pose, `still in ${posed.pose} after its motion ended`);
+  check(!poseAreas.includes(posed.name), `${posed.name} is gone in the new pose`);
+  const newAreas = poseAreas.filter((name) => !firstAreas.includes(name));
+  check(newAreas.length > 0, `the new pose brings its own hit areas (${newAreas.join(', ')})`);
+  await page.screenshot({ path: `${OUT}/poses-3-new-pose.png` });
+
+  // A tap on one of the new pose's areas plays its motion.
+  const next = rows.find((row) => newAreas.includes(row.name) && row.motion !== 'none');
+  if (next) {
+    const point = state.areas[next.name];
+    check((await tapAt(point[0], point[1])) === next.name, `in the new pose, a tap on ${next.name} hits it`);
+    await page.waitForTimeout(500);
+    state = await canvasState();
+    check(state.motion === next.motion, `it plays ${next.motion} (${state.motion})`);
+    await page.waitForTimeout(6000);
+    state = await canvasState();
+    console.log(`  after ${next.name}: pose ${state.pose || '(own idle)'}, areas ${Object.keys(state.areas).sort().join(', ')}`);
+    await page.screenshot({ path: `${OUT}/poses-4-after-${next.name}.png` });
+  }
+
+  if (!switcher) return;
+  // A switch: back to the first pose (a reload), then tap round its values.
+  await reopenChat();
+  state = await canvasState();
+  check(state.pose === '', 'a reload starts in the first pose again');
+  const spot = state.areas[switcher.name];
+  const values = [];
+  // A picture of the whole figure for each value (around the head, if the model has a head area), for the PR.
+  const head = state.areas.TouchHead ?? spot;
+  const figure = { x: Math.max(0, head[0] - 280), y: Math.max(0, head[1] - 90), width: 560, height: 520 };
+  const pictureFigure = (i) => page.screenshot({ path: `${OUT}/poses-6-switch-${i}-figure.png`, clip: figure });
+  const shots = [await clipAround(spot, 420, `${OUT}/poses-5-switch-0.png`)];
+  await pictureFigure(0);
+  for (let i = 1; i <= 2; i++) {
+    check((await tapAt(spot[0], spot[1])) === switcher.name, `tap ${i} on ${switcher.name} hits it`);
+    await page.waitForTimeout(1500);
+    state = await canvasState();
+    values.push(state.switches[switcher.param]);
+    shots.push(await clipAround(spot, 420, `${OUT}/poses-5-switch-${i}.png`));
+    await pictureFigure(i);
+  }
+  console.log(`  ${switcher.param} after each tap: ${values.join(', ')}`);
+  check(values[0] !== undefined && values[1] !== undefined && values[0] !== values[1], `each tap steps ${switcher.param}`);
+  check(!shots[0].equals(shots[1]) && !shots[1].equals(shots[2]), 'each step changes what is drawn there');
+  await reopenChat();
+  state = await canvasState();
+  check(state.switches[switcher.param] === values[1], `after a reload ${switcher.param} is still ${values[1]}`);
+  // Round again to the start.
+  for (let i = 0; i < 5 && state.switches[switcher.param] !== undefined; i++) {
+    await tapAt(state.areas[switcher.name][0], state.areas[switcher.name][1]);
+    await page.waitForTimeout(800);
+    state = await canvasState();
+  }
+  check(state.switches[switcher.param] === undefined, `tapping on wraps ${switcher.param} back to its default`);
+}
+
 async function setBackgroundMode(on) {
   await openLive2DTab();
   const box = page.locator('label:has-text("Show model as chat background") input');
@@ -1388,6 +1525,7 @@ try {
     console.log('OK: avatar overlay is on screen');
   }
   if (testLibrary && stage) await libraryTest();
+  if (testPoses && stage) await posesTest();
   if (testHitAreas && stage) {
     const areas = await hitAreaTest(binding.startsWith('bound'));
     if (testBackground) await backgroundTapTest(areas);

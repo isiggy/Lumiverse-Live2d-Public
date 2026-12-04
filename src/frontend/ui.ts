@@ -383,6 +383,34 @@ function expressionOptions(description: ModelDescription | null): Array<{ value:
   return options;
 }
 
+/** "Then stay in" choices: no change, the model's idle poses, then its other motions. */
+function poseOptions(description: ModelDescription): Array<{ value: string; label: string; group?: string }> {
+  const poses = new Set(description.analysis?.poses ?? []);
+  const options: Array<{ value: string; label: string; group?: string }> = [{ value: 'none', label: 'Then: as usual' }];
+  for (const option of motionOptions(description).slice(1)) {
+    const pose = poses.has(option.value);
+    options.push({
+      value: option.value,
+      label: `Then: ${option.label}`,
+      group: poses.size > 0 ? (pose ? 'Idle poses' : 'Other motions') : undefined,
+    });
+  }
+  // Poses first.
+  return [options[0]!, ...options.slice(1).filter((o) => o.group !== 'Other motions'), ...options.filter((o) => o.group === 'Other motions')];
+}
+
+/** "Switches" choices: none, parameters that look like switches (Touch…), then every other parameter. */
+function switchOptions(description: ModelDescription): Array<{ value: string; label: string; group?: string }> {
+  const options: Array<{ value: string; label: string; group?: string }> = [{ value: 'none', label: 'No switch' }];
+  const ids = description.parameterIds;
+  const likely = ids.filter((id) => /^(touch|hit)/i.test(id));
+  for (const id of likely) options.push({ value: id, label: `Switch: ${id}`, group: 'Switches' });
+  for (const id of ids) {
+    if (!likely.includes(id)) options.push({ value: id, label: `Switch: ${id}`, group: likely.length > 0 ? 'Other parameters' : undefined });
+  }
+  return options;
+}
+
 function motionOptions(description: ModelDescription | null): Array<{ value: string; label: string }> {
   const options = [{ value: 'none', label: 'None' }];
   for (const [group, files] of Object.entries(description?.motions ?? {})) {
@@ -452,6 +480,11 @@ export class SettingsUI {
   /** The stage moved a model (drag); show the new position on the sliders. */
   layoutChanged(): void {
     this.syncLayout?.();
+  }
+
+  /** The stage read more of a model (its poses and their hit areas); show them if it's the one open. */
+  modelDescribed(modelId: string): void {
+    if (this.selectedModelId === modelId && this.root?.isConnected) this.render();
   }
 
   /** Re-render from current state (cheap enough for a settings panel). */
@@ -1369,12 +1402,32 @@ export class SettingsUI {
       });
       motion.title = 'Motion';
       motion.setAttribute('aria-label', `Motion for ${area}`);
+      const pose = select(poseOptions(description), mapping.pose ?? 'none', (value) => {
+        mapping.pose = value;
+        controller.saveDebounced();
+      });
+      pose.title = 'Then stay in: the idle motion the model keeps playing once the tap’s motion is done (a pose)';
+      pose.setAttribute('aria-label', `Then stay in for ${area}`);
+      const param = select(switchOptions(description), mapping.param ?? 'none', (value) => {
+        mapping.param = value;
+        controller.saveDebounced();
+      });
+      param.title = 'Switch: a parameter each tap steps to its next value, such as a hairstyle or outfit';
+      param.setAttribute('aria-label', `Switch for ${area}`);
       const wrap = el('div', 'l2d-mapping');
       const top = el('div', 'l2d-mapping-top');
       top.append(name, iconButton('▶', `Play ${area}`, () => play(mapping)), ...actions);
+      const shownIn = description.analysis?.areaPoses[area];
+      if (shownIn && (description.analysis?.poses.length ?? 0) > 1) {
+        const where = el('span', 'l2d-dim l2d-area-poses', `in ${shownIn.map((value) => value.replace(/_id=random$/, '').replace('_id=', ' ')).join(', ')}`);
+        where.title = 'The idle poses this area is on the model in';
+        name.after(where);
+      }
       const choices = el('div', 'l2d-mapping-choices');
       choices.append(expression, motion);
-      wrap.append(top, choices, message);
+      const more = el('div', 'l2d-mapping-choices');
+      more.append(pose, param);
+      wrap.append(top, choices, more, message);
       return wrap;
     };
 
@@ -1418,6 +1471,30 @@ export class SettingsUI {
               'as models from games often do. These follow the model’s animation.',
           ),
         );
+      }
+      if ((description.analysis?.poses.length ?? 0) > 1) {
+        host.appendChild(
+          help(
+            'This model has several idle poses, and each shows its own hit areas: a tap can move it into another pose ' +
+              '(“Then: idle2”), and the areas of that pose take over. Taps can also switch parts of the model, ' +
+              'such as a hairstyle (“Switch: …”); a switched part stays until it’s tapped round again.',
+          ),
+        );
+        const back = button('Back to the first pose', () => {
+          stage.resetPose(characterId);
+          hint.textContent = stage.isOnStage(characterId, modelId) ? 'Back in the model’s own idle pose.' : 'Show the model first, then try again.';
+        });
+        back.title = 'Return the model to its own idle pose, with its first hit areas';
+        const switched = Object.keys(modelSettings.switch_values);
+        const unswitch = button('Undo switches', () => {
+          for (const id of Object.keys(modelSettings.switch_values)) delete modelSettings.switch_values[id];
+          controller.saveDebounced();
+          hint.textContent = 'Switched parts are back as they were.';
+        });
+        unswitch.title = switched.length > 0 ? `Put back: ${switched.join(', ')}` : 'Put switched parts back as they were';
+        const row = el('div', 'l2d-row');
+        row.append(back, unswitch);
+        host.appendChild(row);
       }
       for (const area of modelAreas) {
         host.appendChild(card(el('span', 'l2d-mapping-name', area), area, []));
@@ -1621,6 +1698,7 @@ export const UI_CSS = `
 .l2d-mapping-name { flex: 1; min-width: 0; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .l2d-mapping-choices { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 6px; }
 .l2d-mapping-choices > .l2d-select { width: 100%; }
+.l2d-area-poses { white-space: nowrap; font-size: 0.85em; }
 .l2d-mapping > .l2d-input { min-width: 0; }
 .l2d-banner { border: 1px solid var(--lumiverse-primary, var(--lumiverse-accent)); border-radius: var(--lumiverse-radius); padding: 8px 10px; margin-bottom: 10px; }
 .l2d-banner-title { font-weight: 600; margin-bottom: 4px; }

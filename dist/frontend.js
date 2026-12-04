@@ -651,7 +651,7 @@ function suggestAreaMotion(area, motions) {
 function suggestClickMotion(motions) {
   return groupMotion(motions, ["tap", "touch", "click", "tapbody", "touchbody"]);
 }
-var unset = (mapping) => !mapping || mapping.motion === "none" && mapping.expression === "none" && mapping.message === "";
+var unset = (mapping) => !mapping || mapping.motion === "none" && mapping.expression === "none" && mapping.message === "" && (mapping.param ?? "none") === "none";
 function applyTapMotions(settings, areaNames, motions) {
   let changed = 0;
   for (const area of areaNames) {
@@ -672,6 +672,306 @@ function applyTapMotions(settings, areaNames, motions) {
     }
   }
   return changed;
+}
+function applyPoseGuesses(settings, areaNames, guesses) {
+  let changed = 0;
+  for (const area of areaNames) {
+    const mapping = settings.hit_areas[area] ??= { expression: "none", motion: "none", message: "" };
+    const motion = guesses.areaMotions?.[area];
+    if (motion && unset(mapping) && mapping.pose === undefined) {
+      mapping.motion = motion;
+      changed++;
+    }
+    const pose = mapping.motion !== "none" ? guesses.tapPoses?.[mapping.motion] : undefined;
+    if (mapping.pose === undefined && pose) {
+      mapping.pose = pose;
+      changed++;
+    }
+    const param = mapping.motion === "none" ? guesses.areaSwitches?.[area] : undefined;
+    if (mapping.param === undefined && param) {
+      mapping.param = param;
+      changed++;
+    }
+  }
+  return changed;
+}
+
+// src/frontend/poses.ts
+function motionFrames(json) {
+  const curves = json?.Curves;
+  if (!Array.isArray(curves))
+    return null;
+  const start = { params: new Map, parts: new Map };
+  const end = { params: new Map, parts: new Map };
+  for (const curve of curves) {
+    const id = curve?.Id;
+    const segments = curve?.Segments;
+    if (typeof id !== "string" || !Array.isArray(segments) || segments.length < 2)
+      continue;
+    const kind = curve.Target === "Parameter" ? "params" : curve.Target === "PartOpacity" ? "parts" : null;
+    if (!kind)
+      continue;
+    const first = Number(segments[1]);
+    const last = Number(segments[segments.length - 1]);
+    if (!Number.isFinite(first) || !Number.isFinite(last))
+      continue;
+    start[kind].set(id, first);
+    end[kind].set(id, last);
+  }
+  return start.params.size + start.parts.size > 0 ? { start, end } : null;
+}
+function motionValue(group, index, count) {
+  return count === 1 ? `${group}_id=random` : `${group}_id=${index}`;
+}
+function parseMotion(motion) {
+  const [group = motion, id] = motion.split("_id=");
+  const index = id === undefined || id === "random" ? 0 : Number(id);
+  return { group, index: Number.isFinite(index) ? index : 0 };
+}
+function idleGroups(motions) {
+  return Object.keys(motions).filter((group) => /^idle/i.test(group) && (motions[group]?.length ?? 0) > 0);
+}
+function frameDistance(a, b, ranges) {
+  let sum = 0;
+  let count = 0;
+  for (const [id, value] of a.params) {
+    const other = b.params.get(id);
+    if (other === undefined)
+      continue;
+    sum += Math.min(1, Math.abs(value - other) / (ranges.get(id) || 1));
+    count++;
+  }
+  for (const [id, value] of a.parts) {
+    const other = b.parts.get(id);
+    if (other === undefined)
+      continue;
+    sum += Math.min(1, Math.abs(value - other));
+    count++;
+  }
+  const enough = Math.max(MIN_SHARED_VALUES, (a.params.size + a.parts.size) * MIN_SHARED_FRACTION);
+  return count === 0 || count < Math.min(enough, a.params.size + a.parts.size) ? Infinity : sum / count;
+}
+function endPose(frame, poses, ranges) {
+  let best = null;
+  let second = Infinity;
+  for (const [pose, start] of poses) {
+    const distance = frameDistance(frame, start, ranges);
+    if (!best || distance < best.distance) {
+      second = best?.distance ?? Infinity;
+      best = { pose, distance };
+    } else {
+      second = Math.min(second, distance);
+    }
+  }
+  if (!best || best.distance > POSE_MATCH_DISTANCE || best.distance > second * POSE_MATCH_MARGIN)
+    return null;
+  return best.pose;
+}
+var MIN_SHARED_VALUES = 10;
+var MIN_SHARED_FRACTION = 0.2;
+var POSE_MATCH_DISTANCE = 0.01;
+var POSE_MATCH_MARGIN = 0.75;
+var MOTION_MATCH_DISTANCE = 0.01;
+var NAME_BONUS = 0.002;
+var SWITCH_TIE = 0.05;
+var MAX_SWITCH_VALUES = 10;
+async function analyzePoses(input) {
+  const { core, motions } = input;
+  const result = { poses: [], areaPoses: {}, tapPoses: {}, areaMotions: {}, areaSwitches: {} };
+  const ranges = new Map;
+  for (let i = 0;i < core.parameters.count; i++) {
+    ranges.set(core.parameters.ids[i], core.parameters.maximumValues[i] - core.parameters.minimumValues[i]);
+  }
+  const frames = new Map;
+  const framesOf = (motion) => {
+    let pending = frames.get(motion);
+    if (!pending) {
+      const { group, index } = parseMotion(motion);
+      const file = motions[group]?.[index];
+      pending = file ? input.readMotion(file).then((json) => motionFrames(json), () => null) : Promise.resolve(null);
+      frames.set(motion, pending);
+    }
+    return pending;
+  };
+  const readAll = (list) => Promise.all(list.map(framesOf));
+  const touchIds = detectHitAreaMeshes(core.drawables.ids);
+  const baseAreas = new Set(input.baseAreas);
+  const groups = idleGroups(motions);
+  const poseStarts = new Map;
+  if (groups.length > 1) {
+    await readAll(groups.flatMap((group) => motions[group].map((_, index, files) => motionValue(group, index, files.length))));
+    for (const group of groups) {
+      const files = motions[group];
+      for (let index = 0;index < files.length; index++) {
+        const pose = motionValue(group, index, files.length);
+        const parsed = await framesOf(pose);
+        if (!parsed)
+          continue;
+        poseStarts.set(pose, parsed.start);
+        result.poses.push(pose);
+        const shown = posed(input, parsed.start, () => touchIds.filter((id) => input.visible(id)));
+        for (const id of shown)
+          (result.areaPoses[id] ??= []).push(pose);
+      }
+    }
+  }
+  const allAreas = [...new Set([...baseAreas, ...Object.keys(result.areaPoses)])];
+  const named = new Map;
+  for (const area of allAreas) {
+    const motion = suggestAreaMotion(area, motions);
+    if (motion !== "none")
+      named.set(area, motion);
+  }
+  if (poseStarts.size > 1) {
+    const claimed = new Set([...named.values()].map((motion) => parseMotion(motion).group));
+    const spareMotions = Object.entries(motions).filter(([group]) => !claimed.has(group) && !groups.includes(group) && /touch|tap|click|hit/i.test(group)).flatMap(([group, files]) => files.map((_, index) => motionValue(group, index, files.length)));
+    const spareFrames = await readAll(spareMotions);
+    const spare = [];
+    spareMotions.forEach((motion, index) => {
+      const parsed = spareFrames[index];
+      if (parsed)
+        spare.push({ motion, start: parsed.start });
+    });
+    const pairs = [];
+    for (const area of allAreas) {
+      if (named.has(area) || !result.areaPoses[area])
+        continue;
+      for (const { motion, start } of spare) {
+        let distance = Infinity;
+        for (const pose of result.areaPoses[area]) {
+          distance = Math.min(distance, frameDistance(start, poseStarts.get(pose), ranges));
+        }
+        if (distance <= MOTION_MATCH_DISTANCE)
+          pairs.push({ area, motion, distance: distance - NAME_BONUS * nameLikeness(area, motion) });
+      }
+    }
+    pairs.sort((a, b) => a.distance - b.distance);
+    const used = new Set;
+    for (const { area, motion } of pairs) {
+      if (result.areaMotions[area] || used.has(motion))
+        continue;
+      result.areaMotions[area] = motion;
+      used.add(motion);
+    }
+    const taps = [...new Set([...named.values(), ...Object.values(result.areaMotions)])];
+    await readAll(taps);
+    for (const motion of taps) {
+      const parsed = await framesOf(motion);
+      const pose = parsed && endPose(parsed.end, poseStarts, ranges);
+      if (pose)
+        result.tapPoses[motion] = pose;
+    }
+  }
+  const idle = allAreas.filter((area) => baseAreas.has(area) && !named.has(area) && !result.areaMotions[area]);
+  if (idle.length > 0) {
+    const switches = findSwitches(input, new Set(touchIds));
+    for (const area of idle) {
+      const index = core.drawables.ids.indexOf(area);
+      if (index < 0)
+        continue;
+      const box = bounds(core.drawables.vertexPositions[index]);
+      let best = null;
+      for (const candidate of switches) {
+        let cover = 0;
+        for (const part of candidate.boxes)
+          cover += overlap(box, part);
+        cover /= Math.max(0.000000001, (box[2] - box[0]) * (box[3] - box[1]));
+        if (cover <= 0)
+          continue;
+        const better = !best || cover > best.cover * (1 + SWITCH_TIE) || cover >= best.cover * (1 - SWITCH_TIE) && candidate.values > best.values;
+        if (better)
+          best = { id: candidate.id, cover, values: candidate.values };
+      }
+      if (best)
+        result.areaSwitches[area] = best.id;
+    }
+  }
+  return result;
+}
+function nameLikeness(area, motion) {
+  const squash = (text) => text.toLowerCase().replace(/[^a-z0-9]/g, "");
+  const a = squash(area);
+  const b = squash(parseMotion(motion).group);
+  const kind = (text) => text.replace(/[0-9]/g, "");
+  return (kind(a) === kind(b) ? 2 : 0) + (/[0-9]$/.test(a) && a.slice(-1) === b.slice(-1) ? 1 : 0);
+}
+function findSwitches(input, touchIds) {
+  const { core } = input;
+  const out = [];
+  for (let p = 0;p < core.parameters.count; p++) {
+    const id = core.parameters.ids[p];
+    if (!/^(touch|hit)/i.test(id))
+      continue;
+    const min = Math.ceil(core.parameters.minimumValues[p]);
+    const max = Math.floor(core.parameters.maximumValues[p]);
+    if (max - min < 1 || max - min + 1 > MAX_SWITCH_VALUES)
+      continue;
+    const shots = [];
+    for (let value = min;value <= max; value++) {
+      const frame = { params: new Map([[id, value]]), parts: new Map };
+      shots.push(posed(input, frame, () => ({
+        shown: Array.from(core.drawables.opacities, (opacity) => opacity > 0.5),
+        boxes: core.drawables.vertexPositions.map((positions) => bounds(positions))
+      })));
+    }
+    const boxes = [];
+    for (let d = 0;d < core.drawables.count; d++) {
+      if (touchIds.has(core.drawables.ids[d]))
+        continue;
+      const first = shots[0].shown[d];
+      if (shots.every((shot) => shot.shown[d] === first))
+        continue;
+      for (const shot of shots)
+        if (shot.shown[d])
+          boxes.push(shot.boxes[d]);
+    }
+    if (boxes.length > 0)
+      out.push({ id, values: max - min + 1, boxes });
+  }
+  return out;
+}
+function bounds(positions) {
+  let x0 = Infinity;
+  let y0 = Infinity;
+  let x1 = -Infinity;
+  let y1 = -Infinity;
+  for (let i = 0;i + 1 < positions.length; i += 2) {
+    x0 = Math.min(x0, positions[i]);
+    x1 = Math.max(x1, positions[i]);
+    y0 = Math.min(y0, positions[i + 1]);
+    y1 = Math.max(y1, positions[i + 1]);
+  }
+  return [x0, y0, x1, y1];
+}
+function overlap(a, b) {
+  const width = Math.min(a[2], b[2]) - Math.max(a[0], b[0]);
+  const height = Math.min(a[3], b[3]) - Math.max(a[1], b[1]);
+  return width > 0 && height > 0 ? width * height : 0;
+}
+function posed(input, frame, measure) {
+  const { core } = input;
+  const values = Float32Array.from(core.parameters.values);
+  const opacities = Float32Array.from(core.parts.opacities);
+  try {
+    core.parameters.values.set(core.parameters.defaultValues);
+    core.parts.opacities.fill(1);
+    for (let i = 0;i < core.parameters.count; i++) {
+      const value = frame.params.get(core.parameters.ids[i]);
+      if (value !== undefined)
+        core.parameters.values[i] = value;
+    }
+    for (let i = 0;i < core.parts.count; i++) {
+      const value = frame.parts.get(core.parts.ids[i]);
+      if (value !== undefined)
+        core.parts.opacities[i] = value;
+    }
+    input.update();
+    return measure();
+  } finally {
+    core.parameters.values.set(values);
+    core.parts.opacities.set(opacities);
+    input.update();
+  }
 }
 
 // vendor/live2dcubismcore.min.js
@@ -709,6 +1009,7 @@ var extra_min_default = 'var __pow=Math.pow;!function(t,e){"object"==typeof expo
 
 // src/frontend/runtime.ts
 var runtimePromise = null;
+var CUBISM_MEMORY_BYTES = 128 * 1024 * 1024;
 var DISPLAY_PATCHES = [
   [
     "setGl(t){this.gl=t}",
@@ -755,6 +1056,7 @@ function ensureLive2DRuntime() {
       if (window.PIXI?.live2d?.Live2DModel)
         return window.PIXI;
       await injectScript(live2dcubismcore_min_default, "cubism4-core");
+      window.Live2DCubismCore?.Memory?.initializeAmountOfMemory?.(CUBISM_MEMORY_BYTES);
       await injectScript(live2d_min_default, "cubism2-core");
       if (!window.PIXI)
         await injectScript(pixi_min_default, "pixi");
@@ -918,6 +1220,7 @@ function defaultModelSettings(hitAreaNames = []) {
     hit_areas: {},
     custom_hit_areas: [],
     show_hit_areas: false,
+    switch_values: {},
     classify_mapping: {}
   };
   for (const label of CLASSIFY_EXPRESSIONS) {
@@ -989,6 +1292,7 @@ function normalizeModelSettings(raw, hitAreaNames = []) {
     animation_click: { ...base.animation_click, ...value.animation_click ?? {} },
     hit_areas: { ...base.hit_areas, ...value.hit_areas ?? {} },
     custom_hit_areas: sanitizeCustomHitAreas(value.custom_hit_areas),
+    switch_values: sanitizeSwitchValues(value.switch_values),
     classify_mapping: { ...base.classify_mapping, ...value.classify_mapping ?? {} }
   };
   return out;
@@ -1019,7 +1323,9 @@ function sanitizeModelSettings(raw) {
   if (out.classify_mapping)
     out.classify_mapping = mappings(out.classify_mapping, {});
   if (out.hit_areas)
-    out.hit_areas = mappings(out.hit_areas, { message: "" });
+    out.hit_areas = mappings(out.hit_areas, { message: "", pose: "none", param: "none" });
+  if (out.switch_values)
+    out.switch_values = sanitizeSwitchValues(out.switch_values);
   if (out.custom_hit_areas)
     out.custom_hit_areas = sanitizeCustomHitAreas(out.custom_hit_areas);
   for (const key of ["animation_starter", "animation_default", "animation_click"]) {
@@ -1057,6 +1363,11 @@ function sanitizeCustomHitAreas(raw) {
     out.push({ name, x, y, width: Math.min(width, 1 - x), height: Math.min(height, 1 - y) });
   }
   return out;
+}
+function sanitizeSwitchValues(raw) {
+  if (!isPlainObject(raw))
+    return {};
+  return Object.fromEntries(Object.entries(raw).filter(([id, value]) => id && typeof value === "number" && Number.isFinite(value)));
 }
 function isPlainObject(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -1175,6 +1486,40 @@ function hitAreaDefsFor(model, json, cubism) {
   }
   return defs;
 }
+function bundleJsonReader(bundle) {
+  const baseDir = dirname(bundle.settingsFile);
+  const lowerCaseIndex = new Map;
+  for (const path of bundle.files.keys())
+    lowerCaseIndex.set(path.toLowerCase(), path);
+  return async (file) => {
+    if (file.startsWith("blob:"))
+      return (await fetch(file)).json();
+    const resolved = normalizePath(baseDir ? `${baseDir}/${file}` : file);
+    const actual = bundle.files.has(resolved) ? resolved : lowerCaseIndex.get(resolved.toLowerCase());
+    const blob = actual === undefined ? undefined : bundle.files.get(actual);
+    return blob ? JSON.parse(await blob.text()) : null;
+  };
+}
+async function analyzeModel(model, bundle, json, motions, defs) {
+  const core = rawCore(model);
+  if (!core || bundle.cubism !== 4 || hitAreaDefsFromBundle(json, 4).length > 0)
+    return null;
+  if (detectHitAreaMeshes(core.drawables.ids).length === 0)
+    return null;
+  const analysis = await analyzePoses({
+    core,
+    update: () => model.internalModel.coreModel.update(),
+    motions,
+    readMotion: bundleJsonReader(bundle),
+    visible: (id) => drawableShown(model, id),
+    baseAreas: defs.map((def) => def.name)
+  });
+  for (const area of Object.keys(analysis.areaPoses)) {
+    if (!defs.some((def) => def.name === area))
+      defs.push({ name: area, drawableId: area, detected: true });
+  }
+  return analysis;
+}
 function describeHitAreas(defs) {
   return {
     hitAreas: [...new Set(defs.map((def) => def.name))],
@@ -1182,7 +1527,34 @@ function describeHitAreas(defs) {
   };
 }
 function isEmptyMapping(mapping) {
-  return !mapping || mapping.expression === "none" && mapping.motion === "none" && !mapping.message;
+  return !mapping || mapping.expression === "none" && mapping.motion === "none" && !mapping.message && (mapping.pose ?? "none") === "none" && (mapping.param ?? "none") === "none";
+}
+function rawCore(model) {
+  const core = model?.internalModel?.coreModel?._model;
+  return core?.parameters?.ids && core?.drawables?.vertexPositions ? core : null;
+}
+function drawableShown(model, drawableId) {
+  const rect = drawableRect(model, drawableId);
+  if (!rect || rect.width <= 0 || rect.height <= 0)
+    return false;
+  const { width, height } = modelSize(model);
+  if (rect.x >= width || rect.y >= height || rect.x + rect.width <= 0 || rect.y + rect.height <= 0)
+    return false;
+  const core = rawCore(model);
+  if (!core)
+    return true;
+  const index = core.drawables.ids.indexOf(drawableId);
+  return index < 0 || (core.drawables.opacities[index] ?? 1) > 0.01;
+}
+function matchIdleGroup(model) {
+  const manager = model?.internalModel?.motionManager;
+  const wanted = manager?.groups?.idle;
+  const definitions = manager?.definitions ?? {};
+  if (typeof wanted !== "string" || definitions[wanted])
+    return;
+  const match = Object.keys(definitions).find((group) => group.toLowerCase() === wanted.toLowerCase());
+  if (match)
+    manager.groups.idle = match;
 }
 function describeFromBundle(bundleJson, cubism) {
   const expressions = [];
@@ -1224,6 +1596,9 @@ class Stage {
   stack = [];
   sharedColumns;
   loadToken = 0;
+  memoryGrew = false;
+  memoryReloads = 0;
+  coreHeap = null;
   ticker = null;
   resizeObserver = null;
   previousInteraction = { characterId: "", message: "" };
@@ -1394,6 +1769,16 @@ class Stage {
           this.deps.log(`Failed to load model "${record.name}": ${String(error)}`);
       }
     }));
+    if (token === this.loadToken && this.memoryGrew) {
+      this.memoryGrew = false;
+      if (this.memoryReloads++ < 2) {
+        this.deps.log("The Live2D core needed more memory; reloading the models so they keep animating.");
+        this.reload();
+        return;
+      }
+    } else if (token === this.loadToken) {
+      this.memoryReloads = 0;
+    }
     if (token === this.loadToken && this.loaded.length > 0 && this.ticker === null) {
       this.ticker = window.setInterval(() => this.tick(), 100);
     }
@@ -1440,6 +1825,7 @@ class Stage {
       objectUrls.forEach((url) => URL.revokeObjectURL(url));
       return;
     }
+    matchIdleGroup(model);
     const parameterIds = model.internalModel.coreModel?._model?.parameters?.ids ?? [];
     const hitAreaDefs = hitAreaDefsFor(model, json, bundle.cubism);
     const description = {
@@ -1473,9 +1859,15 @@ class Stage {
       starterTimer: null,
       thumbnailTimer: null,
       hitAreaDefs,
+      pose: null,
+      analysis: Promise.resolve(),
       areaFrames: null,
-      flash: null
+      flash: null,
+      areasNotedAt: 0
     };
+    entry.analysis = this.readPoses(entry, bundle, json, description);
+    model.internalModel.on("beforeModelUpdate", () => this.holdSwitches(entry));
+    entry.canvas.dataset.live2dSwitches = JSON.stringify(modelSettings.switch_values ?? {});
     this.loaded.push(entry);
     app.ticker.add(() => this.drawAreaFrames(entry));
     this.sortEntries();
@@ -1590,7 +1982,23 @@ class Stage {
     } catch (error) {
       model = await PIXI.live2d.Live2DModel.from(settings, { autoInteract: false });
     }
+    if (this.coreMemoryGrew(model))
+      this.memoryGrew = true;
+    this.coreHeap = rawCore(model)?.parameters.values.buffer ?? this.coreHeap;
     return { model, objectUrls };
+  }
+  coreMemoryGrew(model) {
+    const heap = rawCore(model)?.parameters.values.buffer;
+    if (!heap)
+      return false;
+    return this.loaded.some((entry) => {
+      const other = rawCore(entry.model)?.parameters.values.buffer;
+      return !!other && other !== heap;
+    });
+  }
+  isStale(model) {
+    const heap = rawCore(model)?.parameters.values.buffer;
+    return !!heap && !!this.coreHeap && heap !== this.coreHeap;
   }
   autoDetectParameters(modelSettings, parameterIds) {
     let changed = false;
@@ -1617,6 +2025,80 @@ class Stage {
     if (changed)
       this.deps.saveSettingsDebounced();
   }
+  async readPoses(entry, bundle, json, description) {
+    let analysis = null;
+    try {
+      analysis = await analyzeModel(entry.model, bundle, json, description.motions, entry.hitAreaDefs);
+    } catch (error) {
+      this.deps.log(`Reading the model's poses failed: ${String(error)}`);
+    }
+    if (analysis) {
+      const extra = Object.keys(analysis.areaPoses).filter((area) => !description.hitAreas.includes(area));
+      this.deps.log(`Poses: ${analysis.poses.length}, hit areas at load: ${description.hitAreas.length}, only in other poses: ${extra.length}, ` + `tap poses: ${Object.keys(analysis.tapPoses).length}, switches: ${JSON.stringify(analysis.areaSwitches)}`);
+    }
+    if (!analysis || !this.loaded.includes(entry) || this.isStale(entry.model))
+      return;
+    const record = this.deps.getModelRecord(entry.modelId);
+    const next = { ...description, ...describeHitAreas(entry.hitAreaDefs), analysis };
+    if (record)
+      this.descriptionCache.set(`${record.id}@${record.version}`, next);
+    this.deps.getModelSettings(entry.characterId, entry.modelId, next);
+    this.deps.descriptionChanged(entry.modelId);
+  }
+  holdSwitches(entry) {
+    const values = this.storedSettings(entry)?.switch_values;
+    if (!values)
+      return;
+    const core = entry.model?.internalModel?.coreModel;
+    if (!core)
+      return;
+    for (const id in values) {
+      const value = values[id];
+      if (typeof core.setParameterValueById === "function")
+        core.setParameterValueById(id, value);
+      else if (typeof core.setParamFloat === "function")
+        core.setParamFloat(id, value);
+    }
+  }
+  stepSwitch(entry, id) {
+    const settings = this.settingsFor(entry);
+    const core = rawCore(entry.model);
+    let min = 0;
+    let max = 1;
+    let fallback = 0;
+    if (core) {
+      const index = core.parameters.ids.indexOf(id);
+      if (index < 0) {
+        this.deps.log(`Switch "${id}": the model has no such parameter.`);
+        return;
+      }
+      min = Math.ceil(core.parameters.minimumValues[index]);
+      max = Math.floor(core.parameters.maximumValues[index]);
+      fallback = core.parameters.defaultValues[index];
+    }
+    const current = Math.round(settings.switch_values[id] ?? fallback);
+    const next = current + 1 > max || current < min ? min : current + 1;
+    if (next === fallback)
+      delete settings.switch_values[id];
+    else
+      settings.switch_values[id] = next;
+    this.deps.saveSettingsDebounced();
+    entry.canvas.dataset.live2dSwitches = JSON.stringify(settings.switch_values);
+  }
+  enterPose(entry, pose) {
+    const def = this.storedSettings(entry)?.animation_default;
+    const group = parseMotion(pose).group;
+    const home = group === entry.idleGroup || def?.loop && def.motion !== "none" && group === parseMotion(def.motion).group;
+    entry.pose = home ? null : pose;
+    entry.canvas.dataset.live2dPose = entry.pose ?? "";
+  }
+  resetPose(characterId) {
+    const entry = this.entryFor(characterId);
+    if (!entry || entry.pose === null)
+      return;
+    entry.pose = null;
+    entry.canvas.dataset.live2dPose = "";
+  }
   getDescription(characterId) {
     const entry = this.entryFor(characterId);
     const record = entry ? this.deps.getModelRecord(entry.modelId) : undefined;
@@ -1636,6 +2118,10 @@ class Stage {
     const partial = describeFromBundle(json, bundle.cubism);
     const live = this.loaded.find((entry) => entry.modelId === record.id);
     if (live) {
+      await live.analysis;
+      const again = this.descriptionCache.get(`${record.id}@${record.version}`);
+      if (again)
+        return again;
       const parameterIds = live.model.internalModel.coreModel?._model?.parameters?.ids ?? [];
       const description = {
         ...partial,
@@ -1649,11 +2135,33 @@ class Stage {
     const { model, objectUrls } = await this.instantiate(PIXI, bundle, json, 45);
     const parameterIds = model.internalModel.coreModel?._model?.parameters?.ids ?? [];
     const size = modelSize(model);
-    const hitAreas = describeHitAreas(hitAreaDefsFor(model, json, bundle.cubism));
+    const defs = hitAreaDefsFor(model, json, bundle.cubism);
+    let analysis = null;
+    try {
+      analysis = await analyzeModel(model, bundle, json, partial.motions, defs);
+    } catch (error) {
+      this.deps.log(`Reading the model's poses failed: ${String(error)}`);
+    }
+    const stale = this.isStale(model);
+    if (stale)
+      analysis = null;
+    const hitAreas = describeHitAreas(defs);
     model.destroy(true, true, true);
     objectUrls.forEach((url) => URL.revokeObjectURL(url));
-    const description = { ...partial, ...hitAreas, parameterIds: [...parameterIds].sort(), size };
-    this.descriptionCache.set(`${record.id}@${record.version}`, description);
+    if (this.memoryGrew) {
+      this.memoryGrew = false;
+      this.deps.log("The Live2D core needed more memory; reloading the models so they keep animating.");
+      this.reload();
+    }
+    const description = {
+      ...partial,
+      ...hitAreas,
+      parameterIds: [...parameterIds].sort(),
+      size,
+      ...analysis ? { analysis } : {}
+    };
+    if (!stale)
+      this.descriptionCache.set(`${record.id}@${record.version}`, description);
     return description;
   }
   hostSize() {
@@ -2020,10 +2528,13 @@ class Stage {
         this.deps.sendInteraction(mapping.message, entry.characterId);
       }
     }
+    if (mapping.param && mapping.param !== "none")
+      this.stepSwitch(entry, mapping.param);
     if (mapping.expression !== "none")
       await this.playExpression(entry.characterId, mapping.expression);
-    if (mapping.motion !== "none")
-      await this.playMotion(entry.characterId, mapping.motion);
+    const started = mapping.motion === "none" || await this.playMotion(entry.characterId, mapping.motion);
+    if (started && mapping.pose && mapping.pose !== "none" && this.loaded.includes(entry))
+      this.enterPose(entry, mapping.pose);
   }
   localPoint(entry, point) {
     const PIXI = window.PIXI;
@@ -2063,8 +2574,11 @@ class Stage {
       };
       for (const area of modelSettings.custom_hit_areas ?? [])
         consider(area.name, this.customAreaRect(entry, area));
-      for (const def of entry.hitAreaDefs)
+      for (const def of entry.hitAreaDefs) {
+        if (def.detected && !drawableShown(entry.model, def.drawableId))
+          continue;
         consider(def.name, this.modelAreaRect(entry, def));
+      }
     } catch {}
     return hits;
   }
@@ -2184,7 +2698,12 @@ class Stage {
       const now = performance.now();
       const flash = entry.flash && entry.flash.until > now ? entry.flash.name : null;
       const seen = new Set;
+      const centers = now - entry.areasNotedAt > 500 ? {} : null;
       const outline = (name, rect, color) => {
+        if (centers) {
+          const point = entry.model.toGlobal(new PIXI.Point(rect.x + rect.width / 2, rect.y + rect.height / 2));
+          centers[name] = [Math.round(point.x), Math.round(point.y)];
+        }
         const mapped = !isEmptyMapping(settings.hit_areas?.[name]);
         graphics.lineStyle(2 * pixel, color, mapped ? 1 : 0.6);
         graphics.beginFill(color, name === flash ? 0.4 : 0.12);
@@ -2208,6 +2727,8 @@ class Stage {
         seen.add(name);
       };
       for (const def of entry.hitAreaDefs) {
+        if (def.detected && !drawableShown(entry.model, def.drawableId))
+          continue;
         const rect = this.modelAreaRect(entry, def);
         if (rect)
           outline(def.name, rect, MODEL_AREA_COLOR);
@@ -2220,6 +2741,10 @@ class Stage {
         graphics.beginFill(DRAWING_AREA_COLOR, 0.2);
         graphics.drawRect(Math.min(press.start.x, press.current.x), Math.min(press.start.y, press.current.y), Math.abs(press.current.x - press.start.x), Math.abs(press.current.y - press.start.y));
         graphics.endFill();
+      }
+      if (centers) {
+        entry.areasNotedAt = now;
+        entry.canvas.dataset.live2dAreas = JSON.stringify(centers);
       }
       for (const [name, label] of frames.labels) {
         if (seen.has(name))
@@ -2251,7 +2776,7 @@ class Stage {
       return;
     const mapping = this.deps.getSettings().characterModelsSettings[entry.characterId]?.[entry.modelId]?.animation_default;
     const loop = mapping?.loop === true;
-    const motion = loop && mapping.motion !== "none" ? mapping.motion : null;
+    const motion = entry.pose ?? (loop && mapping.motion !== "none" ? mapping.motion : null);
     if (motion !== entry.loopingMotion) {
       if (motion) {
         const [group = motion, id] = motion.split("_id=");
@@ -2266,7 +2791,7 @@ class Stage {
       if (manager.state.currentPriority <= MOTION_PRIORITY_IDLE)
         manager.stopAllMotions();
     }
-    if (!loop || mapping.expression === "none" || entry.expression === mapping.expression)
+    if (!loop || entry.pose !== null || mapping.expression === "none" || entry.expression === mapping.expression)
       return;
     const state = manager.state;
     if (Math.max(state.currentPriority, state.reservePriority) > MOTION_PRIORITY_IDLE)
@@ -2303,25 +2828,24 @@ class Stage {
     if (tappedArea(motion) !== null)
       motion = this.expandTap(characterId, { expression: "none", motion }).motion;
     if (!this.entryFor(characterId) || motion === "none")
-      return;
+      return false;
     if (force || this.deps.getSettings().global.force_animation) {
       await this.reload();
     }
     const entry = this.entryFor(characterId);
     if (!entry)
-      return;
+      return false;
     const split = motion.split("_id=");
     const group = split[0] ?? motion;
     const id = split[1];
     try {
-      if (id === undefined || id === "random")
-        await entry.model.motion(group);
-      else
-        await entry.model.motion(group, Number(id));
+      const started = id === undefined || id === "random" ? await entry.model.motion(group) : await entry.model.motion(group, Number(id));
       entry.lastMotion = motion;
       entry.canvas.dataset.live2dMotion = motion;
+      return started !== false;
     } catch (error) {
       this.deps.log(`Motion "${motion}" failed: ${String(error)}`);
+      return false;
     }
   }
   async playTalk(characterId, textLength) {
@@ -2660,6 +3184,31 @@ function expressionOptions(description) {
   }
   return options;
 }
+function poseOptions(description) {
+  const poses = new Set(description.analysis?.poses ?? []);
+  const options = [{ value: "none", label: "Then: as usual" }];
+  for (const option of motionOptions(description).slice(1)) {
+    const pose = poses.has(option.value);
+    options.push({
+      value: option.value,
+      label: `Then: ${option.label}`,
+      group: poses.size > 0 ? pose ? "Idle poses" : "Other motions" : undefined
+    });
+  }
+  return [options[0], ...options.slice(1).filter((o) => o.group !== "Other motions"), ...options.filter((o) => o.group === "Other motions")];
+}
+function switchOptions(description) {
+  const options = [{ value: "none", label: "No switch" }];
+  const ids = description.parameterIds;
+  const likely = ids.filter((id) => /^(touch|hit)/i.test(id));
+  for (const id of likely)
+    options.push({ value: id, label: `Switch: ${id}`, group: "Switches" });
+  for (const id of ids) {
+    if (!likely.includes(id))
+      options.push({ value: id, label: `Switch: ${id}`, group: likely.length > 0 ? "Other parameters" : undefined });
+  }
+  return options;
+}
 function motionOptions(description) {
   const options = [{ value: "none", label: "None" }];
   for (const [group, files] of Object.entries(description?.motions ?? {})) {
@@ -2709,6 +3258,10 @@ class SettingsUI {
   }
   layoutChanged() {
     this.syncLayout?.();
+  }
+  modelDescribed(modelId) {
+    if (this.selectedModelId === modelId && this.root?.isConnected)
+      this.render();
   }
   render() {
     const root = this.root;
@@ -3387,12 +3940,32 @@ Used by ${used} character${used === 1 ? "" : "s"}` : ""}`;
       });
       motion.title = "Motion";
       motion.setAttribute("aria-label", `Motion for ${area}`);
+      const pose = select(poseOptions(description), mapping.pose ?? "none", (value) => {
+        mapping.pose = value;
+        controller.saveDebounced();
+      });
+      pose.title = "Then stay in: the idle motion the model keeps playing once the tap’s motion is done (a pose)";
+      pose.setAttribute("aria-label", `Then stay in for ${area}`);
+      const param = select(switchOptions(description), mapping.param ?? "none", (value) => {
+        mapping.param = value;
+        controller.saveDebounced();
+      });
+      param.title = "Switch: a parameter each tap steps to its next value, such as a hairstyle or outfit";
+      param.setAttribute("aria-label", `Switch for ${area}`);
       const wrap = el("div", "l2d-mapping");
       const top = el("div", "l2d-mapping-top");
       top.append(name, iconButton("▶", `Play ${area}`, () => play(mapping)), ...actions);
+      const shownIn = description.analysis?.areaPoses[area];
+      if (shownIn && (description.analysis?.poses.length ?? 0) > 1) {
+        const where = el("span", "l2d-dim l2d-area-poses", `in ${shownIn.map((value) => value.replace(/_id=random$/, "").replace("_id=", " ")).join(", ")}`);
+        where.title = "The idle poses this area is on the model in";
+        name.after(where);
+      }
       const choices = el("div", "l2d-mapping-choices");
       choices.append(expression, motion);
-      wrap.append(top, choices, message);
+      const more = el("div", "l2d-mapping-choices");
+      more.append(pose, param);
+      wrap.append(top, choices, more, message);
       return wrap;
     };
     const draw = (name, done) => {
@@ -3429,6 +4002,25 @@ Used by ${used} character${used === 1 ? "" : "s"}` : ""}`;
       host.appendChild(el("div", "l2d-anim-title", description.hitAreasDetected ? "Found in the model" : "From the model file"));
       if (description.hitAreasDetected) {
         host.appendChild(help("The model’s file lists no hit areas, but the model has art meshes named like them (Touch…, HitArea…), " + "as models from games often do. These follow the model’s animation."));
+      }
+      if ((description.analysis?.poses.length ?? 0) > 1) {
+        host.appendChild(help("This model has several idle poses, and each shows its own hit areas: a tap can move it into another pose " + "(“Then: idle2”), and the areas of that pose take over. Taps can also switch parts of the model, " + "such as a hairstyle (“Switch: …”); a switched part stays until it’s tapped round again."));
+        const back = button("Back to the first pose", () => {
+          stage.resetPose(characterId);
+          hint.textContent = stage.isOnStage(characterId, modelId) ? "Back in the model’s own idle pose." : "Show the model first, then try again.";
+        });
+        back.title = "Return the model to its own idle pose, with its first hit areas";
+        const switched = Object.keys(modelSettings.switch_values);
+        const unswitch = button("Undo switches", () => {
+          for (const id of Object.keys(modelSettings.switch_values))
+            delete modelSettings.switch_values[id];
+          controller.saveDebounced();
+          hint.textContent = "Switched parts are back as they were.";
+        });
+        unswitch.title = switched.length > 0 ? `Put back: ${switched.join(", ")}` : "Put switched parts back as they were";
+        const row = el("div", "l2d-row");
+        row.append(back, unswitch);
+        host.appendChild(row);
       }
       for (const area of modelAreas) {
         host.appendChild(card(el("span", "l2d-mapping-name", area), area, []));
@@ -3616,6 +4208,7 @@ var UI_CSS = `
 .l2d-mapping-name { flex: 1; min-width: 0; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .l2d-mapping-choices { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 6px; }
 .l2d-mapping-choices > .l2d-select { width: 100%; }
+.l2d-area-poses { white-space: nowrap; font-size: 0.85em; }
 .l2d-mapping > .l2d-input { min-width: 0; }
 .l2d-banner { border: 1px solid var(--lumiverse-primary, var(--lumiverse-accent)); border-radius: var(--lumiverse-radius); padding: 8px 10px; margin-bottom: 10px; }
 .l2d-banner-title { font-weight: 600; margin-bottom: 4px; }
@@ -3831,6 +4424,9 @@ function setup(ctx) {
       }
       ensureModelSettingsShape(modelSettings, description?.hitAreas ?? []);
     }
+    if (description?.analysis && applyPoseGuesses(modelSettings, description.hitAreas, description.analysis) > 0) {
+      saveDebounced();
+    }
     return modelSettings;
   };
   const stage = new Stage({
@@ -3839,6 +4435,7 @@ function setup(ctx) {
     getModelSettings: getOrCreateModelSettings,
     saveSettingsDebounced: saveDebounced,
     layoutChanged: () => ui.layoutChanged(),
+    descriptionChanged: (modelId) => ui.modelDescribed(modelId),
     showContextMenu: async (x, y, items) => (await ctx.ui.showContextMenu({ position: { x, y }, items })).selectedKey ?? null,
     assets,
     layer: () => overlayActive ? backgroundModeOn() ? "background" : "front" : null,

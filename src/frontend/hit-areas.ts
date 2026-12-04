@@ -103,7 +103,11 @@ export function suggestClickMotion(motions: Record<string, string[]>): string {
 }
 
 const unset = (mapping: ClickAnimation | undefined) =>
-  !mapping || (mapping.motion === 'none' && mapping.expression === 'none' && mapping.message === '');
+  !mapping ||
+  (mapping.motion === 'none' &&
+    mapping.expression === 'none' &&
+    mapping.message === '' &&
+    (mapping.param ?? 'none') === 'none');
 
 /**
  * Give the hit areas and the "On click" animation the model's own tap motions
@@ -127,6 +131,44 @@ export function applyTapMotions(
     const motion = suggestClickMotion(motions);
     if (motion !== 'none') {
       settings.animation_click.motion = motion;
+      changed++;
+    }
+  }
+  return changed;
+}
+
+/** What a model's own poses and switches suggest for its hit areas (see poses.ts). */
+export interface PoseGuesses {
+  /** For a tap motion (motion value), the idle pose it ends in. */
+  tapPoses?: Record<string, string>;
+  /** A tap motion for areas that have none named after them. */
+  areaMotions?: Record<string, string>;
+  /** The parameter a tap on an area with no motion switches. */
+  areaSwitches?: Record<string, string>;
+}
+
+/**
+ * Fill in the hit areas' motion (where none is set), "Then stay in" pose and
+ * switch from what the model suggests, once each: a field that has been set,
+ * even to none, is left alone. Returns how many fields it set.
+ */
+export function applyPoseGuesses(settings: ModelSettings, areaNames: Iterable<string>, guesses: PoseGuesses): number {
+  let changed = 0;
+  for (const area of areaNames) {
+    const mapping = (settings.hit_areas[area] ??= { expression: 'none', motion: 'none', message: '' });
+    const motion = guesses.areaMotions?.[area];
+    if (motion && unset(mapping) && mapping.pose === undefined) {
+      mapping.motion = motion;
+      changed++;
+    }
+    const pose = mapping.motion !== 'none' ? guesses.tapPoses?.[mapping.motion] : undefined;
+    if (mapping.pose === undefined && pose) {
+      mapping.pose = pose;
+      changed++;
+    }
+    const param = mapping.motion === 'none' ? guesses.areaSwitches?.[area] : undefined;
+    if (mapping.param === undefined && param) {
+      mapping.param = param;
       changed++;
     }
   }
