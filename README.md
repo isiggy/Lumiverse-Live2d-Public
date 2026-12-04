@@ -75,7 +75,7 @@ Under *Model settings > Hit areas*, every hit area gets a row: expression, motio
 
 Some models, Azur Lane's especially, have several idle poses, and each pose shows its own set of hit areas: in yuanchou_3, tapping *TouchIdle2* plays `touch_idle2`, which ends with her sitting in another pose (`idle2`), where *TouchIdle3*, *TouchIdle6*… take over from the first pose's areas. The extension reads this from the model itself (which `Touch…` meshes each idle motion puts on the canvas, and which idle motion each tap motion ends in) and sets it up when the model is bound:
 
-- **Then: …** on an area's row is the pose the model stays in after that area's motion, instead of going back to its default idle. *Then: as usual* goes back as before. Areas that only appear in other poses are tagged with them (*in idle2*), and only the current pose's areas take taps and are outlined.
+- **Then: …** on an area's row is the pose the model stays in after that area's motion, instead of going back to its default idle. *Then: as usual* goes back to the pose the model was in. Areas that only appear in other poses are tagged with them (*in idle2*), and only the current pose's areas take taps and are outlined.
 - **Switch: …** steps a parameter to its next value on each tap, wrapping round, to swap a part of the model: yuanchou_3's *TouchDrag20* switches `TouchFa`, her hairstyle. Switched parts are saved per model, so they stay after a reload. The extension picks the switch whose values change the most of that area's art; it's a guess, so change it if another part should switch.
 - **Back to the first pose** and **Undo switches** under the list put the model back as it started.
 
