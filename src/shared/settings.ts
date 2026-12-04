@@ -147,15 +147,24 @@ export interface GlobalSettings {
   expressionSource: 'llm' | 'native' | 'off';
   /** Model library order and layout in the settings tab. */
   librarySort: LibrarySort;
+  /** Order of the hit areas in Model settings: by name, by the pose they show in, or as the model lists them. */
+  hitAreaSort: HitAreaSort;
   libraryView: LibraryView;
   /** Show the explanations under the settings in the settings tab. */
   showHelp: boolean;
   /** Show a button that reloads the models in the chat's menu bar. */
   showReloadButton: boolean;
+  /** Show a button that puts the models back in their first idle pose in the chat's menu bar. */
+  showResetPoseButton: boolean;
+  /** Show a button that turns hit area hints on and off in the chat's menu bar. */
+  showHintsButton: boolean;
+  /** Mark the middle of each hit area that does something with a small star. */
+  showHitAreaHints: boolean;
 }
 
 export type LibrarySort = 'name' | 'name_desc' | 'newest' | 'oldest' | 'largest' | 'smallest';
 export type LibraryView = 'tiles' | 'list';
+export type HitAreaSort = 'name' | 'pose' | 'model';
 
 export interface Live2DSettings {
   global: GlobalSettings;
@@ -198,9 +207,13 @@ export function defaultGlobalSettings(): GlobalSettings {
     showFrames: false,
     expressionSource: 'llm',
     librarySort: 'name',
+    hitAreaSort: 'name',
     libraryView: 'tiles',
     showHelp: true,
     showReloadButton: true,
+    showResetPoseButton: true,
+    showHintsButton: true,
+    showHitAreaHints: false,
   };
 }
 

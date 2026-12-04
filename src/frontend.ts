@@ -36,6 +36,7 @@ html.live2d-avatars-drawing, html.live2d-avatars-drawing * { cursor: crosshair !
 .live2d-avatars-bar-button { display: flex; align-items: center; justify-content: center; flex-shrink: 0; width: 30px; height: 26px; padding: 0; border: none; border-radius: var(--lcs-radius-xs, 6px); background: transparent; color: var(--lumiverse-text-dim, rgba(230, 230, 240, 0.4)); cursor: pointer; transition: color 120ms ease, background 120ms ease; }
 .live2d-avatars-bar-button:hover { color: var(--lumiverse-text, rgba(230, 230, 240, 0.92)); background: var(--lumiverse-fill, rgba(255, 255, 255, 0.06)); }
 .live2d-avatars-bar-button svg { width: 16px; height: 16px; }
+.live2d-avatars-bar-button[aria-pressed="true"] { color: var(--lumiverse-primary, rgba(140, 130, 255, 0.95)); background: color-mix(in srgb, var(--lumiverse-primary, #8c82ff) 12%, transparent); }
 `;
 
 const TAB_ICON =
@@ -45,6 +46,14 @@ const TAB_ICON =
 // like Lumiverse's own Regenerate.
 const RELOAD_ICON =
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20.5 12a8.5 8.5 0 1 1-2.5-6"/><path d="M18.6 2.5v4h-4"/><circle cx="12" cy="10.2" r="2.2"/><path d="M8.3 16.4c.7-1.9 2.1-2.9 3.7-2.9s3 1 3.7 2.9"/></svg>';
+
+// Back to the first pose: the figure with an arrow turning back (the reload arrow's mirror image, with its head on the left).
+const RESET_POSE_ICON =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 12a8.5 8.5 0 1 0 2.5-6"/><path d="M5.4 2.5v4h4"/><circle cx="12" cy="10.2" r="2.2"/><path d="M8.3 16.4c.7-1.9 2.1-2.9 3.7-2.9s3 1 3.7 2.9"/></svg>';
+
+// Hit area hints: the star the hints put on the model, and a smaller one.
+const HINTS_ICON =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M10 4.5l1.6 5 5 1.6-5 1.6-1.6 5-1.6-5-5-1.6 5-1.6z"/><path d="M18 14.5l.8 2.2 2.2.8-2.2.8-.8 2.2-.8-2.2-2.2-.8 2.2-.8z"/></svg>';
 
 function downloadJson(fileName: string, value: unknown): void {
   const url = URL.createObjectURL(new Blob([JSON.stringify(value, null, 2)], { type: 'application/json' }));
@@ -231,23 +240,95 @@ export function setup(ctx: SpindleFrontendContext) {
   // ── Settings tab ──────────────────────────────────────────────────────────
   let classifyPending: { resolve: (label: string) => void; reject: (error: Error) => void } | null = null;
 
-  // ── Reload button in the chat's menu bar ──
-  // Lumiverse's chat_actions mount sits in the row of icons above the message input.
+  // ── Buttons in the chat's menu bar ──
+  // Lumiverse's chat_actions mount sits in the row of icons above the message input, after the icons
+  // the user can arrange. The same three are also input bar actions: they're listed under Extras (…),
+  // and with Lumiverse Suite enabled, Customize composer can put them anywhere in the row. A button
+  // placed that way stands in for this one, so it isn't shown twice.
   const chatBar = ctx.ui.mount('chat_actions') as HTMLElement;
   chatBar.style.display = 'contents';
-  const chatBarButton = document.createElement('button');
-  chatBarButton.type = 'button';
-  chatBarButton.className = 'live2d-avatars-bar-button';
-  chatBarButton.title = 'Reload Live2D models';
-  chatBarButton.setAttribute('aria-label', 'Reload Live2D models');
-  chatBarButton.innerHTML = RELOAD_ICON;
-  chatBarButton.addEventListener('click', () => controller.reloadStage());
-  const syncChatBarButton = () => {
-    const show = settings.global.enabled && settings.global.showReloadButton;
-    if (show && chatBarButton.parentElement !== chatBar) chatBar.replaceChildren(chatBarButton);
-    else if (!show && chatBarButton.parentElement) chatBarButton.remove();
+  interface BarButton {
+    node: HTMLButtonElement;
+    action: ReturnType<typeof ctx.ui.registerInputBarAction> | null;
+    label: string;
+    shown: () => boolean;
+  }
+  const barButton = (
+    id: string,
+    label: string,
+    icon: string,
+    run: () => void,
+    shown: () => boolean,
+  ): BarButton => {
+    const node = document.createElement('button');
+    node.type = 'button';
+    node.className = 'live2d-avatars-bar-button';
+    node.dataset.live2dBar = id;
+    node.title = label;
+    node.setAttribute('aria-label', label);
+    node.innerHTML = icon;
+    node.addEventListener('click', run);
+    let action: BarButton['action'] = null;
+    try {
+      action = ctx.ui.registerInputBarAction({ id, label, iconSvg: icon });
+      action.onClick(run);
+    } catch (error) {
+      console.warn('[live2d] Could not add an input bar action', error);
+    }
+    return { node, action, label, shown };
   };
-  cleanups.push(() => chatBarButton.remove());
+  const toggleHints = () => {
+    settings.global.showHitAreaHints = !settings.global.showHitAreaHints;
+    saveNow();
+    syncChatBarButton();
+    ui.syncCheckbox('showHitAreaHints', settings.global.showHitAreaHints);
+  };
+  const barButtons: BarButton[] = [
+    barButton('reload', 'Reload Live2D models', RELOAD_ICON, () => controller.reloadStage(), () => settings.global.showReloadButton),
+    barButton(
+      'first-pose',
+      'Live2D: back to the first pose',
+      RESET_POSE_ICON,
+      () => stage.resetPose(),
+      () => settings.global.showResetPoseButton,
+    ),
+    barButton('hints', 'Live2D: hit area hints', HINTS_ICON, toggleHints, () => settings.global.showHintsButton),
+  ];
+  /** Is this action already in the row, put there with Customize composer? */
+  const placedInRow = (button: BarButton) => {
+    const row = chatBar.closest('[data-spindle-mount="chat_actions"]')?.parentElement ?? chatBar.parentElement?.parentElement;
+    if (!row) return false;
+    return [...row.querySelectorAll<HTMLElement>(`button[aria-label="${button.label}"]`)].some((node) => !chatBar.contains(node));
+  };
+  const syncChatBarButton = () => {
+    const enabled = settings.global.enabled;
+    const wanted = barButtons.filter((button) => enabled && button.shown() && !placedInRow(button)).map((button) => button.node);
+    if (wanted.length !== chatBar.children.length || wanted.some((node, index) => chatBar.children[index] !== node)) {
+      chatBar.replaceChildren(...wanted);
+    }
+    for (const button of barButtons) button.action?.setEnabled(enabled);
+    const hints = barButtons[2]!.node;
+    hints.setAttribute('aria-pressed', String(settings.global.showHitAreaHints));
+    hints.title = settings.global.showHitAreaHints ? 'Hide Live2D hit area hints' : 'Show Live2D hit area hints';
+  };
+  // Notice a button added to (or taken out of) the row with Customize composer.
+  let barCheck: number | null = null;
+  const barObserver = new MutationObserver(() => {
+    if (barCheck !== null) return;
+    barCheck = window.setTimeout(() => {
+      barCheck = null;
+      syncChatBarButton();
+    }, 250);
+  });
+  barObserver.observe(document.body, { childList: true, subtree: true });
+  cleanups.push(() => {
+    barObserver.disconnect();
+    if (barCheck !== null) window.clearTimeout(barCheck);
+    for (const button of barButtons) {
+      button.node.remove();
+      button.action?.destroy();
+    }
+  });
 
   const controller: UIController = {
     getSettings: () => settings,
