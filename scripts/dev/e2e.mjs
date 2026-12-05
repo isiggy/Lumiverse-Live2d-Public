@@ -35,6 +35,11 @@
 //                                 # are in Model settings; a tap that leads into a pose keeps the model
 //                                 # there with that pose's hit areas; a switch tap steps its parameter
 //                                 # (and changes what's drawn), stays after a reload and wraps around
+//   lumiverse.sh e2e --hints      # then the chat menu bar's buttons, and hint mode: a star at the
+//                                 # middle of each hit area that does something, where a tap hits that
+//                                 # area, upright, rotated and zoomed, and in background mode; with
+//                                 # --group, every member's model gets its stars
+//   (with --poses, the menu bar's "back to the first pose" button is checked too)
 //   (--model and --slow are handled by lumiverse.sh)
 
 import { createRequire } from 'node:module';
@@ -53,6 +58,7 @@ const placeOnly = process.argv.includes('--place');
 const testHitAreas = process.argv.includes('--hit-areas');
 const testBackground = process.argv.includes('--background');
 const testPoses = process.argv.includes('--poses');
+const testHints = process.argv.includes('--hints');
 // How long a model may take to appear: big models under swiftshader can take many minutes.
 const LOAD_TIMEOUT = Number(process.env.LUMI_LOAD_TIMEOUT_MS) || 180000;
 const lines = (value) => (value || '').split('\n').filter(Boolean);
@@ -787,6 +793,7 @@ async function runGroup() {
   await page.waitForTimeout(3000);
   await page.screenshot({ path: `${OUT}/group-chat.png` });
   const before = await checkColumns(owners, 'group chat');
+  if (testHints) return groupHintsCheck();
   if (placeOnly) return checkPlacement(members, owners);
   if (mixed) await checkStacking(members, owners);
   if (stackOnly) return;
@@ -1042,6 +1049,22 @@ async function checkPlacement(members, owners) {
 }
 
 /** The Hit areas section of Model settings, opened. */
+/** The value chosen in one of the settings tab's search dropdowns (motions, poses, switches). */
+function pickedValue(trigger) {
+  return trigger.getAttribute('data-value');
+}
+
+/** Open a search dropdown and pick an option: by value, by index, or the last one; or type a search first. */
+async function choose(trigger, { value, index, last, search }) {
+  await trigger.click();
+  const pop = page.locator('.l2d-sselect-pop');
+  if (search) await pop.locator('input[type="search"]').fill(search);
+  const options = pop.locator('[role="option"]');
+  const target = value !== undefined ? pop.locator(`[role="option"][data-value="${value}"]`) : last ? options.last() : options.nth(index ?? 0);
+  await target.click();
+  await page.waitForTimeout(200);
+}
+
 async function openHitAreas() {
   await openLive2DTab();
   const hitAreas = page.locator('details.l2d-hit-areas');
@@ -1120,12 +1143,12 @@ async function hitAreaTest(freshBinding) {
     console.log(`Hit areas from the model: ${fileAreas.join(', ')}`);
     // Give every file area a motion, so a tap on the model's body lands on one.
     for (const area of fileAreas) {
-      const motion = section.locator(`.l2d-mapping:has(span.l2d-mapping-name:text-is("${area}")) select`).nth(1);
-      if ((await motion.inputValue()) === 'none') {
-        await motion.selectOption({ index: 1 });
-        console.log(`  ${area}: set to ${await motion.inputValue()}`);
+      const motion = section.locator(`.l2d-mapping:has(span.l2d-mapping-name:text-is("${area}")) [aria-label="Motion for ${area}"]`);
+      if ((await pickedValue(motion)) === 'none') {
+        await choose(motion, { index: 1 });
+        console.log(`  ${area}: set to ${await pickedValue(motion)}`);
       } else {
-        console.log(`  ${area}: ${await motion.inputValue()} (already set)`);
+        console.log(`  ${area}: ${await pickedValue(motion)} (already set)`);
       }
     }
   }
@@ -1133,7 +1156,7 @@ async function hitAreaTest(freshBinding) {
     // haru_ja has a "Tap" motion group: a new binding plays it on click.
     const onClick = await page.evaluate(() => {
       const title = [...document.querySelectorAll('.l2d-anim-title')].find((node) => node.textContent === 'On click');
-      return title?.closest('.l2d-anim')?.querySelectorAll('select')[1]?.value ?? null;
+      return title?.closest('.l2d-anim')?.querySelector('.l2d-sselect')?.dataset.value ?? null;
     });
     check(onClick === 'Tap_id=random', `a new binding's On click uses the model's tap motion (${onClick})`);
   }
@@ -1168,10 +1191,9 @@ async function hitAreaTest(freshBinding) {
     'drawing an area turns on Show hit areas',
   );
   // Give it a motion: the last one in the list, unlike On click's.
-  const headMotion = section.locator('.l2d-mapping:has(input.l2d-area-name)').first().locator('select').nth(1);
-  const motionCount = await headMotion.locator('option').count();
-  await headMotion.selectOption({ index: motionCount - 1 });
-  const chosenMotion = await headMotion.inputValue();
+  const headMotion = section.locator('.l2d-mapping:has(input.l2d-area-name)').first().locator('[aria-label^="Motion for"]');
+  await choose(headMotion, { last: true });
+  const chosenMotion = await pickedValue(headMotion);
   await page.waitForTimeout(1000);
   await page.screenshot({ path: `${OUT}/hit-3-area-in-settings.png` });
 
@@ -1211,7 +1233,7 @@ async function hitAreaTest(freshBinding) {
   await reopenChat();
   check((await tapAt(headCenter.x, headCenter.y)) === 'Face', 'after a reload the area is still there');
   section = await openHitAreas();
-  const motion = await section.locator('.l2d-mapping:has(input.l2d-area-name)').first().locator('select').nth(1).inputValue();
+  const motion = await pickedValue(section.locator('.l2d-mapping:has(input.l2d-area-name)').first().locator('[aria-label^="Motion for"]'));
   check(motion === chosenMotion, `after a reload the area keeps its motion (${motion})`);
   await page.keyboard.press('Escape');
   return { headCenter, center, chosenMotion };
@@ -1247,15 +1269,23 @@ async function posesTest() {
   let section = await openHitAreas();
   const show = section.locator('label:has-text("Show hit areas on the model") input');
   if (!(await show.isChecked())) await show.click();
-  const rows = await section.locator('.l2d-mapping:has(span.l2d-mapping-name)').evaluateAll((nodes) =>
+  // Read the areas in the model's own order, so the area picked below is the same whatever the sort.
+  await section.locator('select[aria-label="Sort hit areas"]').selectOption('model');
+  await page.waitForTimeout(500);
+  section = await openHitAreas();
+  const modelOrder = await section.locator('.l2d-mapping:has(span.l2d-mapping-name)').evaluateAll((nodes) =>
     nodes.map((row) => ({
       name: row.querySelector('span.l2d-mapping-name').textContent,
-      motion: row.querySelector('select[aria-label^="Motion for"]').value,
-      pose: row.querySelector('select[aria-label^="Then stay in for"]')?.value ?? 'none',
-      param: row.querySelector('select[aria-label^="Switch for"]')?.value ?? 'none',
+      motion: row.querySelector('[aria-label^="Motion for"]').dataset.value,
+      pose: row.querySelector('[aria-label^="Then stay in for"]')?.dataset.value ?? 'none',
+      param: row.querySelector('[aria-label^="Switch for"]')?.dataset.value ?? 'none',
       shownIn: row.querySelector('.l2d-area-poses')?.textContent ?? '',
     })),
   );
+  await section.locator('select[aria-label="Sort hit areas"]').selectOption('name');
+  await page.waitForTimeout(500);
+  section = await openHitAreas();
+  const rows = modelOrder;
   const posesOf = (row) => (row.shownIn ? row.shownIn.replace(/^in /, '').split(', ') : []);
   for (const row of rows) {
     console.log(`  ${row.name} ${row.shownIn}: motion ${row.motion}, then ${row.pose}, switch ${row.param}`);
@@ -1269,6 +1299,11 @@ async function posesTest() {
   check(rows.some((row) => posesOf(row).length > 0 && !posesOf(row).includes('idle')), 'areas that only show in other poses are listed');
   await section.locator('.l2d-mapping:has(span.l2d-mapping-name)').first().scrollIntoViewIfNeeded();
   await page.screenshot({ path: `${OUT}/poses-1-settings.png` });
+  const byName = await section
+    .locator('.l2d-mapping:has(span.l2d-mapping-name)')
+    .evaluateAll((nodes) => nodes.map((node) => ({ name: node.dataset.area })));
+  await searchAndSortTest(section, byName);
+  section = await openHitAreas();
   // Start from the first pose with nothing switched.
   const undo = section.locator('button:text-is("Undo switches")');
   if (await undo.count()) await undo.click();
@@ -1290,6 +1325,11 @@ async function posesTest() {
   // Let the tap's motion finish and the pose's idle loop come round at least once.
   await page.waitForTimeout(8000);
   state = await canvasState();
+  // Between the tap's motion and the pose's idle the meshes can all be parked for a moment.
+  for (let i = 0; i < 10 && Object.keys(state.areas).length === 0; i++) {
+    await page.waitForTimeout(1000);
+    state = await canvasState();
+  }
   const poseAreas = Object.keys(state.areas).sort();
   console.log(`  ${posed.pose} areas: ${poseAreas.join(', ')}`);
   check(state.pose === posed.pose, `still in ${posed.pose} after its motion ended`);
@@ -1311,6 +1351,18 @@ async function posesTest() {
     console.log(`  after ${next.name}: pose ${state.pose || '(own idle)'}, areas ${Object.keys(state.areas).sort().join(', ')}`);
     await page.screenshot({ path: `${OUT}/poses-4-after-${next.name}.png` });
   }
+
+  // The chat menu bar's button puts the model back in its first pose, with that pose's areas.
+  await barButton('first-pose').click();
+  await page.waitForTimeout(500);
+  state = await canvasState();
+  check(state.pose === '', `the first pose button lets go of ${posed.pose} (${state.pose || 'own idle'})`);
+  await page.waitForTimeout(4000);
+  state = await canvasState();
+  const backAreas = Object.keys(state.areas).sort();
+  console.log(`  after the first pose button: areas ${backAreas.join(', ')}`);
+  check(backAreas.includes(posed.name) && newAreas.every((name) => !backAreas.includes(name)), `the first pose's areas are back (${posed.name})`);
+  await page.screenshot({ path: `${OUT}/poses-7-first-pose-button.png` });
 
   if (!switcher) return;
   // A switch: back to the first pose (a reload), then tap round its values.
@@ -1346,6 +1398,204 @@ async function posesTest() {
     state = await canvasState();
   }
   check(state.switches[switcher.param] === undefined, `tapping on wraps ${switcher.param} back to its default`);
+}
+
+/** One of this extension's buttons in the chat menu bar: 'reload', 'first-pose' or 'hints'. */
+function barButton(id) {
+  return page.locator(`button[data-live2d-bar="${id}"]`);
+}
+
+/** The hint stars on each Live2D canvas, in viewport coordinates: [{ name: [x, y] }] in canvas order. */
+function hintStars() {
+  return page.evaluate(() =>
+    [...document.querySelectorAll('.live2d-avatars-canvas')].map((canvas) => {
+      if (canvas.dataset.live2dHints === undefined) return null;
+      const rect = canvas.getBoundingClientRect();
+      const stars = JSON.parse(canvas.dataset.live2dHints);
+      for (const name of Object.keys(stars)) stars[name] = [rect.left + stars[name][0], rect.top + stars[name][1]];
+      return stars;
+    }),
+  );
+}
+
+async function setHints(on) {
+  const button = barButton('hints');
+  if (((await button.getAttribute('aria-pressed')) === 'true') !== on) await button.click();
+  await page.waitForTimeout(1200);
+}
+
+/**
+ * A tap on each star hits the area it marks. Between taps the model goes back to its first pose and
+ * idle (the menu bar button), since a tap's motion moves the areas around while it plays.
+ */
+async function tapStars(stars, what) {
+  const names = Object.keys(stars);
+  const missed = [];
+  for (const name of names) {
+    const now = (await hintStars())[0] ?? {};
+    const at = now[name] ?? stars[name];
+    const hit = await tapAt(at[0], at[1]);
+    if (hit !== name) missed.push(`${name} → ${hit || 'none'}`);
+    await barButton('first-pose').click();
+    await page.waitForTimeout(3500);
+  }
+  check(missed.length === 0, `${what}: a tap on each star hits its area (${names.length - missed.length} of ${names.length}${missed.length ? `; missed ${missed.join(', ')}` : ''})`);
+}
+
+async function hintsTest() {
+  console.log('Chat menu bar and hit area hints:');
+  await setBackgroundMode(false);
+  // Where the outlines put the areas' centers, to compare with the stars.
+  let section = await openHitAreas();
+  const show = section.locator('label:has-text("Show hit areas on the model") input');
+  if (!(await show.isChecked())) await show.click();
+  await reopenChat();
+  const ids = await page.locator('button[data-live2d-bar]').evaluateAll((nodes) => nodes.map((node) => node.dataset.live2dBar));
+  check(ids.join() === 'reload,first-pose,hints', `the chat menu bar has the three buttons (${ids.join(', ')})`);
+  // The same three are input bar actions, under Extras (…), where Customize composer can pick them up.
+  await page.locator('button[title="Extras"]').first().click();
+  await page.waitForTimeout(500);
+  const extras = await page.evaluate(() => document.body.innerText);
+  check(
+    ['Reload Live2D models', 'Live2D: back to the first pose', 'Live2D: hit area hints'].every((label) => extras.includes(label)),
+    'the three are also under Extras (…)',
+  );
+  await page.screenshot({ path: `${OUT}/hints-0b-extras.png` });
+  await page.keyboard.press('Escape');
+  await page.waitForTimeout(300);
+  await setHints(true);
+  check((await barButton('hints').getAttribute('aria-pressed')) === 'true', 'the hints button shows it is on');
+  const outlines = (await canvasState()).areas;
+  let stars = (await hintStars())[0] ?? {};
+  console.log(`  stars: ${Object.keys(stars).join(', ')}`);
+  check(Object.keys(stars).length > 0, 'hint mode puts stars on the model');
+  check(Object.keys(stars).every((name) => outlines[name]), 'each star marks an area on show');
+  const off = Object.keys(stars).map((name) => Math.hypot(stars[name][0] - outlines[name][0], stars[name][1] - outlines[name][1]));
+  check(off.every((d) => d < 15), `each star is at its area's middle (off by at most ${Math.round(Math.max(...off))} px)`);
+  await page.screenshot({ path: `${OUT}/hints-1-with-outlines.png` });
+
+  // Stars alone, as a user would see them.
+  section = await openHitAreas();
+  await section.locator('label:has-text("Show hit areas on the model") input').uncheck();
+  await reopenChat();
+  stars = (await hintStars())[0] ?? {};
+  check(Object.keys(stars).length > 0, 'hint mode stays on after a reload');
+  await page.screenshot({ path: `${OUT}/hints-2-stars.png` });
+  const first = Object.values(stars)[0];
+  if (first) await clipAround(first, 360, `${OUT}/hints-2b-star-closeup.png`);
+  await tapStars(stars, 'upright');
+
+  // Rotated and zoomed out, the stars follow the model.
+  await openLive2DTab();
+  await setSlider('Rotation', -60);
+  await setSlider('Zoom', 0.7);
+  await page.waitForTimeout(1000);
+  await reopenChat();
+  const turned = (await hintStars())[0] ?? {};
+  check(Object.keys(turned).length > 0, 'rotated and zoomed out, the model still has stars');
+  check(
+    Object.keys(turned).some((name) => stars[name] && Math.hypot(turned[name][0] - stars[name][0], turned[name][1] - stars[name][1]) > 30),
+    'rotated and zoomed out, the stars moved with the model',
+  );
+  await page.screenshot({ path: `${OUT}/hints-3-rotated-zoomed.png` });
+  await tapStars(turned, 'rotated and zoomed out');
+  await openLive2DTab();
+  await setSlider('Rotation', 0);
+  await setSlider('Zoom', 1);
+  await page.waitForTimeout(1000);
+
+  // The model as the chat background.
+  await setBackgroundMode(true);
+  await reopenChat();
+  const behind = (await hintStars())[0] ?? {};
+  check(Object.keys(behind).length > 0, 'in background mode the model has stars');
+  await page.screenshot({ path: `${OUT}/hints-4-background.png` });
+  // The menu bar, with the hints button on (in front mode the model covers it).
+  const bar = await barButton('reload').evaluate((node) => {
+    const row = node.closest('[data-spindle-mount="chat_actions"]')?.parentElement ?? node.parentElement.parentElement;
+    const rect = row.getBoundingClientRect();
+    return { x: rect.left, y: rect.top, width: rect.width, height: rect.height };
+  });
+  await page.screenshot({ path: `${OUT}/hints-0-chat-bar.png`, clip: { x: Math.max(0, bar.x - 8), y: bar.y - 8, width: bar.width + 16, height: bar.height + 16 } });
+  await setBackgroundMode(false);
+  await reopenChat();
+
+  await setHints(false);
+  check((await barButton('hints').getAttribute('aria-pressed')) === 'false', 'the hints button shows it is off');
+  check((await hintStars())[0] === null, 'turned off, the stars are gone');
+  await openLive2DTab();
+  check(!(await page.locator('label:has-text("Show hit area hints") input').isChecked()), 'the Global checkbox follows the button');
+  // Taps on switch areas changed them: put them back.
+  const undo = (await openHitAreas()).locator('button:text-is("Undo switches")');
+  if (await undo.count()) await undo.click();
+  await page.keyboard.press('Escape');
+}
+
+/** Hint stars on every member's model in a group chat (models with tap areas, such as yuanchou_3). */
+async function groupHintsCheck() {
+  await setHints(true);
+  const stars = await hintStars();
+  const counts = stars.map((each) => (each ? Object.keys(each).length : 0));
+  check(counts.length > 1 && counts.every((count) => count > 0), `in the group chat every model has stars (${counts.join(', ')})`);
+  await page.screenshot({ path: `${OUT}/hints-5-group.png` });
+  await setHints(false);
+}
+
+/** Hit areas: Search, Sort, and the motion dropdowns in natural order with a search field. */
+async function searchAndSortTest(section, rows) {
+  const natural = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+  const shownNames = () =>
+    section
+      .locator('.l2d-mapping:has(span.l2d-mapping-name)')
+      .evaluateAll((nodes) => nodes.filter((node) => node.getClientRects().length > 0).map((node) => node.dataset.area));
+  const names = rows.map((row) => row.name);
+  check(
+    names.every((name, i) => i === 0 || natural.compare(names[i - 1], name) <= 0),
+    `hit areas are in natural order by name (${names.slice(0, 6).join(', ')}…)`,
+  );
+  const search = section.locator('input[aria-label="Search hit areas"]');
+  await search.fill('idle2');
+  await page.waitForTimeout(200);
+  let shown = await shownNames();
+  check(shown.length > 0 && shown.length < names.length && shown.every((name) => name.toLowerCase().includes('idle2')), `Search narrows the areas (“idle2”: ${shown.join(', ')})`);
+  await search.scrollIntoViewIfNeeded();
+  await page.screenshot({ path: `${OUT}/search-1-hit-areas.png` });
+  await search.fill('');
+  await page.waitForTimeout(200);
+  check((await shownNames()).length === names.length, 'clearing the search shows every area again');
+
+  const sorter = section.locator('select[aria-label="Sort hit areas"]');
+  await sorter.selectOption('pose');
+  await page.waitForTimeout(500);
+  section = await openHitAreas();
+  const byPose = await section.locator('.l2d-mapping:has(span.l2d-mapping-name)').evaluateAll((nodes) =>
+    nodes.map((node) => node.querySelector('.l2d-area-poses')?.textContent ?? ''),
+  );
+  const firstOther = byPose.findIndex((where) => !/\bidle\b/.test(where.replace(/^in /, '').split(', ')[0] ?? ''));
+  check(firstOther > 0 && byPose.slice(0, firstOther).every((where) => /\bidle(,|$)/.test(where.replace(/^in /, ''))), `Sort by pose puts the first pose’s areas first (${firstOther} of them)`);
+  await section.locator('select[aria-label="Sort hit areas"]').scrollIntoViewIfNeeded();
+  await page.screenshot({ path: `${OUT}/search-2-sort-by-pose.png` });
+  await section.locator('select[aria-label="Sort hit areas"]').selectOption('name');
+  await page.waitForTimeout(500);
+  section = await openHitAreas();
+
+  // A motion dropdown: natural order, and typing narrows it.
+  const motion = section.locator('[aria-label^="Motion for"]').first();
+  await motion.scrollIntoViewIfNeeded();
+  await motion.click();
+  const pop = page.locator('.l2d-sselect-pop');
+  const values = await pop.locator('[role="option"]').evaluateAll((nodes) => nodes.map((node) => node.dataset.value));
+  const idles = values.map((value) => /^idle(\d+)_id=random$/.exec(value)?.[1]).filter(Boolean).map(Number);
+  check(idles.length > 1 && idles.every((n, i) => i === 0 || idles[i - 1] < n), `the motion dropdown lists idle motions in number order (idle${idles.join(', idle')})`);
+  await page.screenshot({ path: `${OUT}/search-3-motion-dropdown.png` });
+  await pop.locator('input[type="search"]').fill('idle1');
+  await page.waitForTimeout(200);
+  const found = await pop.locator('[role="option"]').allInnerTexts();
+  check(found.length > 0 && found.every((text) => text.toLowerCase().includes('idle1')), `typing in the dropdown narrows it (“idle1”: ${found.length} motions)`);
+  await page.screenshot({ path: `${OUT}/search-4-motion-search.png` });
+  await page.keyboard.press('Escape');
+  check(!(await pop.count()), 'Escape closes the dropdown');
+  check(!!(await page.locator('.l2d-root').count()) && (await page.locator('.l2d-root').isVisible()), 'and leaves the settings tab open');
 }
 
 async function setBackgroundMode(on) {
@@ -1439,19 +1689,21 @@ async function backgroundTapTest({ headCenter, center, chosenMotion }) {
   const emotions = page.locator('.l2d-section:has(> .l2d-section-title:text-is("Emotion mappings"))');
   await emotions.evaluate((node) => (node.open = true));
   const joy = emotions.locator('.l2d-mapping-row:has(> span.l2d-emotion:text-is("joy"))');
-  const joyMotion = joy.locator('select').nth(1);
-  const tapOptions = await joyMotion.locator('optgroup[label^="Taps"] option').evaluateAll((nodes) =>
-    nodes.map((node) => node.value),
+  const joyMotion = joy.locator('.l2d-sselect');
+  await joyMotion.click();
+  const tapOptions = (await page.locator('.l2d-sselect-pop [role="option"]').evaluateAll((nodes) => nodes.map((node) => node.dataset.value))).filter(
+    (value) => value.startsWith('tap:'),
   );
+  await page.keyboard.press('Escape');
   check(tapOptions.includes('tap:Face'), `Emotion mappings offer the model’s taps (${tapOptions.join(', ')})`);
-  await joyMotion.selectOption('tap:Face');
+  await choose(joyMotion, { value: 'tap:Face' });
   await page.waitForTimeout(800);
   await joy.locator('button:text-is("▶")').click();
   await page.waitForTimeout(3000);
   const played = await page.evaluate(() => document.querySelector('.live2d-avatars-canvas')?.dataset.live2dMotion ?? null);
   check(played === chosenMotion, `an emotion set to “Tap Face” plays Face’s motion (${played})`);
   await page.screenshot({ path: `${OUT}/bg-2-emotion-tap.png` });
-  await joyMotion.selectOption('none');
+  await choose(joyMotion, { value: 'none' });
   await page.waitForTimeout(800);
   await setBackgroundMode(false);
 }
@@ -1530,6 +1782,8 @@ try {
     const areas = await hitAreaTest(binding.startsWith('bound'));
     if (testBackground) await backgroundTapTest(areas);
   }
+  // After --hit-areas, which draws an area on models whose file has none (haru_ja).
+  if (testHints && stage) await hintsTest();
 } finally {
   await browser.close();
 }

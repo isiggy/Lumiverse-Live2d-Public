@@ -1181,9 +1181,13 @@ function defaultGlobalSettings() {
     showFrames: false,
     expressionSource: "llm",
     librarySort: "name",
+    hitAreaSort: "name",
     libraryView: "tiles",
     showHelp: true,
-    showReloadButton: true
+    showReloadButton: true,
+    showResetPoseButton: true,
+    showHintsButton: true,
+    showHitAreaHints: false
   };
 }
 function defaultSettings() {
@@ -1393,6 +1397,8 @@ var HIT_FLASH_MS = 600;
 var TAP_MAX_MS = 500;
 var TAP_SLOP_PX = 8;
 var MIN_DRAWN_AREA = 0.01;
+var HINT_STAR_RADIUS = 7;
+var HINT_GRID = 8;
 var MODEL_AREA_COLOR = 4891647;
 var CUSTOM_AREA_COLOR = 16752704;
 var DRAWING_AREA_COLOR = 6217866;
@@ -1863,13 +1869,18 @@ class Stage {
       analysis: Promise.resolve(),
       areaFrames: null,
       flash: null,
-      areasNotedAt: 0
+      areasNotedAt: 0,
+      hints: null,
+      hintsNotedAt: 0
     };
     entry.analysis = this.readPoses(entry, bundle, json, description);
     model.internalModel.on("beforeModelUpdate", () => this.holdSwitches(entry));
     entry.canvas.dataset.live2dSwitches = JSON.stringify(modelSettings.switch_values ?? {});
     this.loaded.push(entry);
-    app.ticker.add(() => this.drawAreaFrames(entry));
+    app.ticker.add(() => {
+      this.drawAreaFrames(entry);
+      this.drawHints(entry);
+    });
     this.sortEntries();
     this.applyCursorParams(entry, modelSettings);
     this.applyLayout(entry, modelSettings);
@@ -1931,7 +1942,11 @@ class Stage {
       model.scale.set(box * 0.96 / Math.max(w, h));
       model.x = box / 2;
       model.y = box / 2;
-      const frames = [...entry.frames, ...entry.areaFrames ? [entry.areaFrames.container] : []].map((frame) => [frame, frame.visible]);
+      const frames = [
+        ...entry.frames,
+        ...entry.areaFrames ? [entry.areaFrames.container] : [],
+        ...entry.hints ? [entry.hints] : []
+      ].map((frame) => [frame, frame.visible]);
       for (const [frame] of frames)
         frame.visible = false;
       app.renderer.render(app.stage);
@@ -2093,11 +2108,17 @@ class Stage {
     entry.canvas.dataset.live2dPose = entry.pose ?? "";
   }
   resetPose(characterId) {
-    const entry = this.entryFor(characterId);
-    if (!entry || entry.pose === null)
-      return;
-    entry.pose = null;
-    entry.canvas.dataset.live2dPose = "";
+    const entries = characterId === undefined ? [...this.loaded] : [this.entryFor(characterId)].filter((entry) => !!entry);
+    for (const entry of entries) {
+      entry.pose = null;
+      entry.lastMotion = null;
+      entry.canvas.dataset.live2dPose = "";
+      try {
+        this.loopDefault(entry);
+        entry.model.internalModel.motionManager.stopAllMotions();
+      } catch {}
+    }
+    return entries.length > 0;
   }
   getDescription(characterId) {
     const entry = this.entryFor(characterId);
@@ -2755,6 +2776,100 @@ class Stage {
       }
     } catch {}
   }
+  drawHints(entry) {
+    const PIXI = window.PIXI;
+    if (!PIXI || !this.loaded.includes(entry))
+      return;
+    const settings = this.storedSettings(entry);
+    if (!settings || !this.deps.getSettings().global.showHitAreaHints) {
+      if (entry.hints)
+        entry.hints.visible = false;
+      if (entry.canvas.dataset.live2dHints !== undefined)
+        delete entry.canvas.dataset.live2dHints;
+      return;
+    }
+    try {
+      if (!entry.hints) {
+        entry.hints = new PIXI.Graphics;
+        entry.model.addChild(entry.hints);
+      }
+      const graphics = entry.hints;
+      if (entry.model.children[entry.model.children.length - 1] !== graphics)
+        entry.model.addChild(graphics);
+      graphics.visible = true;
+      graphics.clear();
+      const transform = entry.model.worldTransform;
+      const pixel = 1 / (Math.hypot(transform.a, transform.b) || 1);
+      const angle = Math.atan2(transform.b, transform.a);
+      const flip = transform.a * transform.d - transform.b * transform.c < 0 ? -1 : 1;
+      const now = performance.now();
+      const alpha = 0.72 + 0.2 * Math.sin(now / 450);
+      const centers = now - entry.hintsNotedAt > 500 ? {} : null;
+      const areas = [];
+      const consider = (name, rect) => {
+        const mapping = settings.hit_areas?.[name];
+        if (rect && mapping && !isEmptyMapping(mapping))
+          areas.push({ name, rect });
+      };
+      for (const area of settings.custom_hit_areas ?? [])
+        consider(area.name, this.customAreaRect(entry, area));
+      for (const def of entry.hitAreaDefs) {
+        if (def.detected && !drawableShown(entry.model, def.drawableId))
+          continue;
+        consider(def.name, this.modelAreaRect(entry, def));
+      }
+      const inside = (rect, x, y) => x >= rect.x && y >= rect.y && x <= rect.x + rect.width && y <= rect.y + rect.height;
+      for (const { name, rect } of areas) {
+        const size = rect.width * rect.height;
+        const smaller = areas.filter((other) => other.rect.width * other.rect.height < size);
+        const free = (x, y) => !smaller.some((other) => inside(other.rect, x, y));
+        let cx = rect.x + rect.width / 2;
+        let cy = rect.y + rect.height / 2;
+        if (!free(cx, cy)) {
+          let best = null;
+          let bestDistance = Infinity;
+          for (let i = 1;i < HINT_GRID; i++) {
+            for (let j = 1;j < HINT_GRID; j++) {
+              const x = rect.x + rect.width * i / HINT_GRID;
+              const y = rect.y + rect.height * j / HINT_GRID;
+              const distance = Math.hypot(x - cx, y - cy);
+              if (distance < bestDistance && free(x, y)) {
+                best = [x, y];
+                bestDistance = distance;
+              }
+            }
+          }
+          if (!best)
+            continue;
+          [cx, cy] = best;
+        }
+        if (centers) {
+          const point = entry.model.toGlobal(new PIXI.Point(cx, cy));
+          centers[name] = [Math.round(point.x), Math.round(point.y)];
+        }
+        const points = (outer, inner) => {
+          const list = [];
+          for (let i = 0;i < 8; i++) {
+            const radius = (i % 2 === 0 ? outer : inner) * pixel;
+            const theta = flip * (i * (Math.PI / 4) - Math.PI / 2 - angle);
+            list.push(cx + Math.cos(theta) * radius, cy + Math.sin(theta) * radius);
+          }
+          return list;
+        };
+        graphics.lineStyle(0);
+        graphics.beginFill(0, 0.28 * alpha);
+        graphics.drawPolygon(points(HINT_STAR_RADIUS + 2, HINT_STAR_RADIUS * 0.3 + 1.6));
+        graphics.endFill();
+        graphics.beginFill(16777215, alpha);
+        graphics.drawPolygon(points(HINT_STAR_RADIUS, HINT_STAR_RADIUS * 0.3));
+        graphics.endFill();
+      }
+      if (centers) {
+        entry.hintsNotedAt = now;
+        entry.canvas.dataset.live2dHints = JSON.stringify(centers);
+      }
+    } catch {}
+  }
   tick() {
     const globals = this.deps.getSettings().global;
     for (const entry of this.loaded) {
@@ -3011,6 +3126,160 @@ function select(options, value, onChange) {
   node.addEventListener("change", () => onChange(node.value));
   return node;
 }
+var openChoices = null;
+function searchSelect(options, value, onChange) {
+  const trigger = el("button", "l2d-select l2d-sselect");
+  trigger.type = "button";
+  trigger.setAttribute("aria-haspopup", "listbox");
+  trigger.setAttribute("aria-expanded", "false");
+  let current = options.find((option) => option.value === value) ?? options[0];
+  const show = () => {
+    trigger.textContent = current?.label ?? "";
+    trigger.dataset.value = current?.value ?? "";
+  };
+  show();
+  Object.defineProperty(trigger, "value", { get: () => current?.value ?? "" });
+  const open = () => {
+    openChoices?.close();
+    const pop = el("div", "l2d-sselect-pop");
+    const search = el("input", "l2d-input l2d-sselect-search");
+    search.type = "search";
+    search.placeholder = "Search…";
+    search.setAttribute("aria-label", `Search ${trigger.getAttribute("aria-label") ?? "options"}`);
+    const list = el("div", "l2d-sselect-list");
+    list.setAttribute("role", "listbox");
+    pop.append(search, list);
+    let rows = [];
+    let active = -1;
+    const highlight = (index) => {
+      rows[active]?.classList.remove("l2d-sselect-active");
+      active = Math.max(0, Math.min(rows.length - 1, index));
+      const row = rows[active];
+      if (!row)
+        return;
+      row.classList.add("l2d-sselect-active");
+      row.scrollIntoView({ block: "nearest" });
+    };
+    const fill = () => {
+      const words = search.value.toLowerCase().split(/\s+/).filter(Boolean);
+      list.replaceChildren();
+      rows = [];
+      let group;
+      for (const option of options) {
+        const text = `${option.label} ${option.group ?? ""}`.toLowerCase();
+        if (!words.every((word) => text.includes(word)))
+          continue;
+        if (option.group && option.group !== group)
+          list.appendChild(el("div", "l2d-sselect-group", option.group));
+        group = option.group;
+        const row = el("div", "l2d-sselect-option", option.label);
+        row.setAttribute("role", "option");
+        row.dataset.value = option.value;
+        row.setAttribute("aria-selected", String(option.value === current?.value));
+        row.addEventListener("mousedown", (event) => event.preventDefault());
+        row.addEventListener("click", () => choose(option));
+        row.addEventListener("mousemove", () => {
+          const index = rows.indexOf(row);
+          if (index !== active)
+            highlight(index);
+        });
+        rows.push(row);
+        list.appendChild(row);
+      }
+      if (rows.length === 0)
+        list.appendChild(el("div", "l2d-sselect-empty", "No matches"));
+      active = -1;
+      const selected = rows.findIndex((row) => row.dataset.value === current?.value);
+      highlight(words.length === 0 && selected >= 0 ? selected : 0);
+    };
+    const place = () => {
+      const rect = trigger.getBoundingClientRect();
+      const width = Math.max(rect.width, 220);
+      const left = Math.max(8, Math.min(rect.left, window.innerWidth - width - 8));
+      const below = window.innerHeight - rect.bottom - 8;
+      const height = Math.min(360, Math.max(below, rect.top - 8));
+      pop.style.left = `${left}px`;
+      pop.style.width = `${width}px`;
+      pop.style.maxHeight = `${height}px`;
+      if (below >= Math.min(360, rect.top - 8) || below >= 240) {
+        pop.style.top = `${rect.bottom + 4}px`;
+        pop.style.bottom = "";
+      } else {
+        pop.style.top = "";
+        pop.style.bottom = `${window.innerHeight - rect.top + 4}px`;
+      }
+    };
+    const onOutside = (event) => {
+      const target = event.target;
+      if (target && !pop.contains(target) && !trigger.contains(target))
+        close();
+    };
+    const onScroll = (event) => {
+      if (!pop.contains(event.target))
+        close();
+    };
+    const close = (refocus = false) => {
+      if (openChoices?.pop !== pop)
+        return;
+      openChoices = null;
+      pop.remove();
+      trigger.setAttribute("aria-expanded", "false");
+      document.removeEventListener("pointerdown", onOutside, true);
+      window.removeEventListener("scroll", onScroll, true);
+      window.removeEventListener("resize", onResize);
+      if (refocus)
+        trigger.focus();
+    };
+    const onResize = () => close();
+    const choose = (option) => {
+      close(true);
+      if (option.value === current?.value)
+        return;
+      current = option;
+      show();
+      onChange(option.value);
+    };
+    search.addEventListener("input", fill);
+    search.addEventListener("keydown", (event) => {
+      if (event.key === "ArrowDown")
+        highlight(active + 1);
+      else if (event.key === "ArrowUp")
+        highlight(active - 1);
+      else if (event.key === "PageDown")
+        highlight(active + 8);
+      else if (event.key === "PageUp")
+        highlight(active - 8);
+      else if (event.key === "Enter") {
+        const value = rows[active]?.dataset.value;
+        const option = options.find((each) => each.value === value);
+        if (option)
+          choose(option);
+      } else if (event.key === "Escape" || event.key === "Tab")
+        close(event.key === "Escape");
+      else
+        return;
+      event.preventDefault();
+      event.stopPropagation();
+    });
+    document.body.appendChild(pop);
+    openChoices = { pop, close: () => close() };
+    trigger.setAttribute("aria-expanded", "true");
+    place();
+    fill();
+    search.focus({ preventScroll: true });
+    document.addEventListener("pointerdown", onOutside, true);
+    window.addEventListener("scroll", onScroll, true);
+    window.addEventListener("resize", onResize);
+  };
+  trigger.addEventListener("click", () => openChoices?.pop && trigger.getAttribute("aria-expanded") === "true" ? openChoices.close() : open());
+  trigger.addEventListener("keydown", (event) => {
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      open();
+    }
+  });
+  return trigger;
+}
 function slider(label, options, value, onInput) {
   const decimals = (String(options.step).split(".")[1] ?? "").length;
   const clamp = (next) => Number(Math.min(options.max, Math.max(options.min, next)).toFixed(decimals));
@@ -3109,7 +3378,8 @@ function field(label, ...controls) {
   wrap.appendChild(el("span", "l2d-label", label));
   const box = el("div", "l2d-field-control");
   for (const control of controls) {
-    if ((control instanceof HTMLSelectElement || control instanceof HTMLInputElement) && !control.hasAttribute("aria-label")) {
+    const labelled = control instanceof HTMLSelectElement || control instanceof HTMLInputElement || control.classList.contains("l2d-sselect");
+    if (labelled && !control.hasAttribute("aria-label")) {
       control.setAttribute("aria-label", label);
     }
     box.appendChild(control);
@@ -3142,6 +3412,7 @@ var SORT_OPTIONS = [
   { value: "smallest", label: "Smallest first" }
 ];
 var SEARCH_THRESHOLD = 6;
+var HIT_AREA_TOOLS_FROM = 4;
 var byName = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
 function sortModels(models, sort) {
   const time = (model) => Date.parse(model.importedAt) || 0;
@@ -3199,7 +3470,7 @@ function poseOptions(description) {
 }
 function switchOptions(description) {
   const options = [{ value: "none", label: "No switch" }];
-  const ids = description.parameterIds;
+  const ids = [...description.parameterIds].sort((a, b) => byName.compare(a, b));
   const likely = ids.filter((id) => /^(touch|hit)/i.test(id));
   for (const id of likely)
     options.push({ value: id, label: `Switch: ${id}`, group: "Switches" });
@@ -3211,7 +3482,8 @@ function switchOptions(description) {
 }
 function motionOptions(description) {
   const options = [{ value: "none", label: "None" }];
-  for (const [group, files] of Object.entries(description?.motions ?? {})) {
+  const groups = Object.entries(description?.motions ?? {}).sort(([a], [b]) => byName.compare(a, b));
+  for (const [group, files] of groups) {
     if (files.length === 1) {
       options.push({ value: `${group}_id=random`, label: group });
     } else {
@@ -3226,14 +3498,14 @@ function motionOptions(description) {
 function emotionMotionOptions(description, modelSettings) {
   const [none, ...motions] = motionOptions(description);
   const areas = [...description?.hitAreas ?? [], ...modelSettings.custom_hit_areas.map((area) => area.name)];
-  const taps = [...new Set(areas)].filter(Boolean).map((area) => ({ value: tapMotion(area), label: `Tap ${area}`, group: "Taps (as set in Hit areas)" }));
+  const taps = [...new Set(areas)].filter(Boolean).sort((a, b) => byName.compare(a, b)).map((area) => ({ value: tapMotion(area), label: `Tap ${area}`, group: "Taps (as set in Hit areas)" }));
   taps.push({ value: tapMotion(""), label: "Tap the model (On click)", group: "Taps (as set in Hit areas)" });
   return [none, ...motions.map((option) => ({ ...option, group: "Motions" })), ...taps];
 }
 function parameterOptions(description) {
   return [
     { value: "none", label: "Select parameter id" },
-    ...(description?.parameterIds ?? []).map((id) => ({ value: id, label: id }))
+    ...[...description?.parameterIds ?? []].sort((a, b) => byName.compare(a, b)).map((id) => ({ value: id, label: id }))
   ];
 }
 
@@ -3241,6 +3513,7 @@ class SettingsUI {
   controller;
   root = null;
   selectedCharacterId = null;
+  hitAreaQuery = "";
   lastActiveCharacterId = null;
   syncLayout = null;
   selectedModelId = null;
@@ -3251,6 +3524,11 @@ class SettingsUI {
   pendingMounts = [];
   constructor(controller) {
     this.controller = controller;
+  }
+  syncCheckbox(setting, checked) {
+    for (const input of this.root?.querySelectorAll(`input[data-l2d-setting="${setting}"]`) ?? []) {
+      input.checked = checked;
+    }
   }
   mount(root) {
     this.root = root;
@@ -3267,6 +3545,7 @@ class SettingsUI {
     const root = this.root;
     if (!root)
       return;
+    openChoices?.close();
     for (const handle of this.mounted.splice(0)) {
       try {
         handle.destroy();
@@ -3324,6 +3603,32 @@ class SettingsUI {
       })),
       help("Each new character message plays the animation mapped to its emotion (Model settings → Emotion mappings)."),
       controller.usingOverlay() ? null : note("Overlay permission not granted — the avatar renders in the preview box below."),
+      (() => {
+        const hints = checkbox("Show hit area hints", globals.showHitAreaHints, (value) => {
+          globals.showHitAreaHints = value;
+          controller.saveNow();
+          controller.syncChatBarButton();
+        }, "A small star marks the middle of each hit area that does something when tapped, without outlining it. " + "The ✦ button in the chat menu bar turns this on and off.");
+        hints.querySelector("input").dataset.l2dSetting = "showHitAreaHints";
+        return hints;
+      })(),
+      el("div", "l2d-anim-title", "Buttons in the chat menu bar"),
+      checkbox("Reload the models", globals.showReloadButton, (value) => {
+        globals.showReloadButton = value;
+        controller.saveDebounced();
+        controller.syncChatBarButton();
+      }),
+      checkbox("Back to the first pose", globals.showResetPoseButton, (value) => {
+        globals.showResetPoseButton = value;
+        controller.saveDebounced();
+        controller.syncChatBarButton();
+      }, "Same as Model settings → Hit areas → Back to the first pose, for every model in the chat."),
+      checkbox("Hit area hints on and off", globals.showHintsButton, (value) => {
+        globals.showHintsButton = value;
+        controller.saveDebounced();
+        controller.syncChatBarButton();
+      }),
+      help("These sit after Lumiverse’s own icons, above the message input, and are also under Extras (…). " + "To put them in your own order, enable the Lumiverse Suite extension and add them with Customize composer " + "(the gear at the end of the row); one you add there takes the place of the button here."),
       checkbox("Show help text", globals.showHelp, (value) => {
         globals.showHelp = value;
         controller.saveDebounced();
@@ -3344,11 +3649,6 @@ class SettingsUI {
         controller.saveDebounced();
         controller.stage.setShowFrames(value);
       }),
-      checkbox("Reload button in the chat menu bar", globals.showReloadButton, (value) => {
-        globals.showReloadButton = value;
-        controller.saveDebounced();
-        controller.syncChatBarButton();
-      }, "Adds a button that reloads the Live2D models next to the chat’s other icons, above the message input."),
       row(button("Reload Live2D", () => controller.reloadStage()))
     ]));
     if (!controller.usingOverlay()) {
@@ -3842,7 +4142,7 @@ Used by ${used} character${used === 1 ? "" : "s"}` : ""}`;
           mark();
         });
         expression.setAttribute("aria-label", `Expression for ${label}`);
-        const motion = select(emotionMotionOptions(description, modelSettings), mapping.motion, (value) => {
+        const motion = searchSelect(emotionMotionOptions(description, modelSettings), mapping.motion, (value) => {
           mapping.motion = value;
           changed();
           mark();
@@ -3911,6 +4211,19 @@ Used by ${used} character${used === 1 ? "" : "s"}` : ""}`;
     const modelAreas = description.hitAreas;
     const custom = modelSettings.custom_hit_areas;
     const taken = (name) => modelAreas.includes(name) || custom.some((area) => area.name === name);
+    const globals = controller.getSettings().global;
+    const poses = description.analysis?.poses ?? [];
+    const sort = globals.hitAreaSort === "pose" && poses.length < 2 ? "name" : globals.hitAreaSort ?? "name";
+    const poseRank = (name) => {
+      const shownIn = description.analysis?.areaPoses[name] ?? [];
+      const ranks = shownIn.map((pose) => poses.indexOf(pose)).filter((rank) => rank >= 0);
+      return ranks.length > 0 ? Math.min(...ranks) : poses.length;
+    };
+    function sortAreas(items, nameOf = (item) => String(item)) {
+      if (sort === "model")
+        return items;
+      return [...items].sort((a, b) => (sort === "pose" ? poseRank(nameOf(a)) - poseRank(nameOf(b)) : 0) || byName.compare(nameOf(a), nameOf(b)));
+    }
     host.appendChild(checkbox("Show hit areas on the model", modelSettings.show_hit_areas, (value) => {
       modelSettings.show_hit_areas = value;
       controller.saveDebounced();
@@ -3934,25 +4247,26 @@ Used by ${used} character${used === 1 ? "" : "s"}` : ""}`;
       });
       expression.title = "Expression";
       expression.setAttribute("aria-label", `Expression for ${area}`);
-      const motion = select(motionOptions(description), mapping.motion, (value) => {
+      const motion = searchSelect(motionOptions(description), mapping.motion, (value) => {
         mapping.motion = value;
         controller.saveDebounced();
       });
       motion.title = "Motion";
       motion.setAttribute("aria-label", `Motion for ${area}`);
-      const pose = select(poseOptions(description), mapping.pose ?? "none", (value) => {
+      const pose = searchSelect(poseOptions(description), mapping.pose ?? "none", (value) => {
         mapping.pose = value;
         controller.saveDebounced();
       });
       pose.title = "Then stay in: the idle motion the model keeps playing once the tap’s motion is done (a pose)";
       pose.setAttribute("aria-label", `Then stay in for ${area}`);
-      const param = select(switchOptions(description), mapping.param ?? "none", (value) => {
+      const param = searchSelect(switchOptions(description), mapping.param ?? "none", (value) => {
         mapping.param = value;
         controller.saveDebounced();
       });
       param.title = "Switch: a parameter each tap steps to its next value, such as a hairstyle or outfit";
       param.setAttribute("aria-label", `Switch for ${area}`);
       const wrap = el("div", "l2d-mapping");
+      wrap.dataset.area = area;
       const top = el("div", "l2d-mapping-top");
       top.append(name, iconButton("▶", `Play ${area}`, () => play(mapping)), ...actions);
       const shownIn = description.analysis?.areaPoses[area];
@@ -4022,7 +4336,7 @@ Used by ${used} character${used === 1 ? "" : "s"}` : ""}`;
         row.append(back, unswitch);
         host.appendChild(row);
       }
-      for (const area of modelAreas) {
+      for (const area of sortAreas(modelAreas)) {
         host.appendChild(card(el("span", "l2d-mapping-name", area), area, []));
       }
     } else {
@@ -4030,7 +4344,7 @@ Used by ${used} character${used === 1 ? "" : "s"}` : ""}`;
     }
     if (custom.length > 0)
       host.appendChild(el("div", "l2d-anim-title", "Drawn on the model"));
-    for (const area of custom) {
+    for (const area of sortAreas(custom, (each) => each.name)) {
       const name = el("input", "l2d-input l2d-area-name");
       name.type = "text";
       name.value = area.name;
@@ -4075,6 +4389,59 @@ Used by ${used} character${used === 1 ? "" : "s"}` : ""}`;
       });
       remove.classList.add("l2d-btn-danger");
       host.appendChild(card(name, area.name, [redraw, remove]));
+    }
+    const cards = [...host.querySelectorAll(":scope > .l2d-mapping")];
+    if (cards.length >= HIT_AREA_TOOLS_FROM) {
+      const search = el("input", "l2d-input l2d-area-search");
+      search.type = "search";
+      search.placeholder = "Search…";
+      search.setAttribute("aria-label", "Search hit areas");
+      search.value = this.hitAreaQuery;
+      const none = note("No hit areas match.");
+      none.classList.add("l2d-area-none");
+      const filter = () => {
+        this.hitAreaQuery = search.value;
+        const words = search.value.toLowerCase().split(/\s+/).filter(Boolean);
+        let shown = 0;
+        for (const node of cards) {
+          const match = words.every((word) => (node.dataset.area ?? "").toLowerCase().includes(word));
+          node.hidden = !match;
+          if (match)
+            shown++;
+        }
+        for (const title of host.querySelectorAll(":scope > .l2d-anim-title")) {
+          let next = title.nextElementSibling;
+          while (next && !next.classList.contains("l2d-mapping") && !next.classList.contains("l2d-anim-title"))
+            next = next.nextElementSibling;
+          if (next?.classList.contains("l2d-mapping")) {
+            let any = false;
+            for (let node = next;node && !node.classList.contains("l2d-anim-title"); node = node.nextElementSibling) {
+              if (node.classList.contains("l2d-mapping") && !node.hidden)
+                any = true;
+            }
+            title.hidden = !any && words.length > 0;
+          }
+        }
+        none.hidden = shown > 0;
+      };
+      search.addEventListener("input", filter);
+      const sortOptions = [
+        { value: "name", label: "Sort: name" },
+        ...poses.length > 1 ? [{ value: "pose", label: "Sort: pose" }] : [],
+        { value: "model", label: "Sort: model’s order" }
+      ];
+      const sorter = select(sortOptions, sort, (value) => {
+        globals.hitAreaSort = value;
+        controller.saveDebounced();
+        rerender();
+      });
+      sorter.setAttribute("aria-label", "Sort hit areas");
+      sorter.title = poses.length > 1 ? "Pose: the first pose’s areas first, then each other pose’s" : "Order of the hit areas";
+      const tools = el("div", "l2d-row l2d-area-tools");
+      tools.append(search, sorter);
+      cards[0].before(tools);
+      tools.after(none);
+      filter();
     }
     const newName = el("input", "l2d-input l2d-area-name");
     newName.type = "text";
@@ -4137,7 +4504,7 @@ Used by ${used} character${used === 1 ? "" : "s"}` : ""}`;
       mapping.expression = value;
       controller.saveDebounced();
     })));
-    wrap.appendChild(field("Motion", select(motionOptions(description), mapping.motion, (value) => {
+    wrap.appendChild(field("Motion", searchSelect(motionOptions(description), mapping.motion, (value) => {
       mapping.motion = value;
       controller.saveDebounced();
     })));
@@ -4175,6 +4542,19 @@ var UI_CSS = `
 .l2d-hint { color: var(--lumiverse-text-dim); font-size: 12px; line-height: 1.4; }
 .l2d-hide-help .l2d-help, .l2d-hide-help .l2d-hint { display: none; }
 .l2d-select { max-width: 100%; min-width: 0; padding: 4px 6px; border-radius: var(--lumiverse-radius); border: 1px solid var(--lumiverse-border); background: var(--lumiverse-fill); color: var(--lumiverse-text); font: inherit; text-overflow: ellipsis; }
+.l2d-sselect { display: block; text-align: left; white-space: nowrap; overflow: hidden; cursor: pointer; padding-right: 24px; background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23999' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E"); background-repeat: no-repeat; background-position: right 6px center; background-size: 14px; }
+.l2d-sselect-pop { position: fixed; z-index: 100000; display: flex; flex-direction: column; gap: 6px; padding: 6px; border-radius: var(--lumiverse-radius, 8px); border: 1px solid var(--lumiverse-border, rgba(255, 255, 255, 0.12)); background: var(--lumiverse-bg-elevated, var(--lumiverse-bg, #1c1b22)); color: var(--lumiverse-text, #eee); box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45); font: inherit; font-size: 13px; }
+.l2d-sselect-search { flex: none; min-width: 0; width: 100%; box-sizing: border-box; }
+.l2d-sselect-list { overflow-y: auto; min-height: 0; overscroll-behavior: contain; }
+.l2d-sselect-group { padding: 6px 8px 2px; font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--lumiverse-text-dim, #999); }
+.l2d-sselect-option { padding: 5px 8px; border-radius: calc(var(--lumiverse-radius, 8px) - 2px); cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.l2d-sselect-option[aria-selected="true"] { color: var(--lumiverse-primary, var(--lumiverse-accent, #8c82ff)); }
+.l2d-sselect-active { background: var(--lumiverse-fill, rgba(255, 255, 255, 0.08)); }
+.l2d-area-tools { margin: 10px 0 4px; flex-wrap: nowrap; }
+.l2d-mapping[hidden], .l2d-anim-title[hidden], .l2d-area-none[hidden] { display: none !important; }
+.l2d-area-tools > .l2d-input { min-width: 0; }
+.l2d-area-tools > .l2d-select { flex: none; }
+.l2d-sselect-empty { padding: 6px 8px; color: var(--lumiverse-text-dim, #999); }
 .l2d-input { flex: 1; min-width: 120px; padding: 4px 8px; border-radius: var(--lumiverse-radius); border: 1px solid var(--lumiverse-border); background: var(--lumiverse-fill); color: var(--lumiverse-text); font: inherit; }
 .l2d-slider { margin: 6px 0 2px; }
 .l2d-slider-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; color: var(--lumiverse-text-muted); min-height: 28px; }
@@ -4364,9 +4744,12 @@ html.live2d-avatars-drawing, html.live2d-avatars-drawing * { cursor: crosshair !
 .live2d-avatars-bar-button { display: flex; align-items: center; justify-content: center; flex-shrink: 0; width: 30px; height: 26px; padding: 0; border: none; border-radius: var(--lcs-radius-xs, 6px); background: transparent; color: var(--lumiverse-text-dim, rgba(230, 230, 240, 0.4)); cursor: pointer; transition: color 120ms ease, background 120ms ease; }
 .live2d-avatars-bar-button:hover { color: var(--lumiverse-text, rgba(230, 230, 240, 0.92)); background: var(--lumiverse-fill, rgba(255, 255, 255, 0.06)); }
 .live2d-avatars-bar-button svg { width: 16px; height: 16px; }
+.live2d-avatars-bar-button[aria-pressed="true"] { color: var(--lumiverse-primary, rgba(140, 130, 255, 0.95)); background: color-mix(in srgb, var(--lumiverse-primary, #8c82ff) 12%, transparent); }
 `;
 var TAB_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4.2"/><path d="M9.5 7.5h.01M14.5 7.5h.01"/><path d="M10 10c.6.6 1.3.9 2 .9s1.4-.3 2-.9"/><path d="M4.5 21c.8-3.6 3.9-6 7.5-6s6.7 2.4 7.5 6"/></svg>';
 var RELOAD_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20.5 12a8.5 8.5 0 1 1-2.5-6"/><path d="M18.6 2.5v4h-4"/><circle cx="12" cy="10.2" r="2.2"/><path d="M8.3 16.4c.7-1.9 2.1-2.9 3.7-2.9s3 1 3.7 2.9"/></svg>';
+var RESET_POSE_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 12a8.5 8.5 0 1 0 2.5-6"/><path d="M5.4 2.5v4h4"/><circle cx="12" cy="10.2" r="2.2"/><path d="M8.3 16.4c.7-1.9 2.1-2.9 3.7-2.9s3 1 3.7 2.9"/></svg>';
+var HINTS_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M10 4.5l1.6 5 5 1.6-5 1.6-1.6 5-1.6-5-5-1.6 5-1.6z"/><path d="M18 14.5l.8 2.2 2.2.8-2.2.8-.8 2.2-.8-2.2-2.2-.8 2.2-.8z"/></svg>';
 function downloadJson(fileName, value) {
   const url = URL.createObjectURL(new Blob([JSON.stringify(value, null, 2)], { type: "application/json" }));
   const link = document.createElement("a");
@@ -4528,21 +4911,72 @@ function setup(ctx) {
   let classifyPending = null;
   const chatBar = ctx.ui.mount("chat_actions");
   chatBar.style.display = "contents";
-  const chatBarButton = document.createElement("button");
-  chatBarButton.type = "button";
-  chatBarButton.className = "live2d-avatars-bar-button";
-  chatBarButton.title = "Reload Live2D models";
-  chatBarButton.setAttribute("aria-label", "Reload Live2D models");
-  chatBarButton.innerHTML = RELOAD_ICON;
-  chatBarButton.addEventListener("click", () => controller.reloadStage());
-  const syncChatBarButton = () => {
-    const show = settings.global.enabled && settings.global.showReloadButton;
-    if (show && chatBarButton.parentElement !== chatBar)
-      chatBar.replaceChildren(chatBarButton);
-    else if (!show && chatBarButton.parentElement)
-      chatBarButton.remove();
+  const barButton = (id, label, icon, run, shown) => {
+    const node = document.createElement("button");
+    node.type = "button";
+    node.className = "live2d-avatars-bar-button";
+    node.dataset.live2dBar = id;
+    node.title = label;
+    node.setAttribute("aria-label", label);
+    node.innerHTML = icon;
+    node.addEventListener("click", run);
+    let action = null;
+    try {
+      action = ctx.ui.registerInputBarAction({ id, label, iconSvg: icon });
+      action.onClick(run);
+    } catch (error) {
+      console.warn("[live2d] Could not add an input bar action", error);
+    }
+    return { node, action, label, shown };
   };
-  cleanups.push(() => chatBarButton.remove());
+  const toggleHints = () => {
+    settings.global.showHitAreaHints = !settings.global.showHitAreaHints;
+    saveNow();
+    syncChatBarButton();
+    ui.syncCheckbox("showHitAreaHints", settings.global.showHitAreaHints);
+  };
+  const barButtons = [
+    barButton("reload", "Reload Live2D models", RELOAD_ICON, () => controller.reloadStage(), () => settings.global.showReloadButton),
+    barButton("first-pose", "Live2D: back to the first pose", RESET_POSE_ICON, () => stage.resetPose(), () => settings.global.showResetPoseButton),
+    barButton("hints", "Live2D: hit area hints", HINTS_ICON, toggleHints, () => settings.global.showHintsButton)
+  ];
+  const placedInRow = (button) => {
+    const row = chatBar.closest('[data-spindle-mount="chat_actions"]')?.parentElement ?? chatBar.parentElement?.parentElement;
+    if (!row)
+      return false;
+    return [...row.querySelectorAll(`button[aria-label="${button.label}"]`)].some((node) => !chatBar.contains(node));
+  };
+  const syncChatBarButton = () => {
+    const enabled = settings.global.enabled;
+    const wanted = barButtons.filter((button) => enabled && button.shown() && !placedInRow(button)).map((button) => button.node);
+    if (wanted.length !== chatBar.children.length || wanted.some((node, index) => chatBar.children[index] !== node)) {
+      chatBar.replaceChildren(...wanted);
+    }
+    for (const button of barButtons)
+      button.action?.setEnabled(enabled);
+    const hints = barButtons[2].node;
+    hints.setAttribute("aria-pressed", String(settings.global.showHitAreaHints));
+    hints.title = settings.global.showHitAreaHints ? "Hide Live2D hit area hints" : "Show Live2D hit area hints";
+  };
+  let barCheck = null;
+  const barObserver = new MutationObserver(() => {
+    if (barCheck !== null)
+      return;
+    barCheck = window.setTimeout(() => {
+      barCheck = null;
+      syncChatBarButton();
+    }, 250);
+  });
+  barObserver.observe(document.body, { childList: true, subtree: true });
+  cleanups.push(() => {
+    barObserver.disconnect();
+    if (barCheck !== null)
+      window.clearTimeout(barCheck);
+    for (const button of barButtons) {
+      button.node.remove();
+      button.action?.destroy();
+    }
+  });
   const controller = {
     getSettings: () => settings,
     getModels: () => models,

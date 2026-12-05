@@ -67,6 +67,10 @@ const TAP_MAX_MS = 500;
 const TAP_SLOP_PX = 8;
 /** Smallest hit area that can be drawn, as a fraction of the model canvas's side. */
 const MIN_DRAWN_AREA = 0.01;
+/** Hint mode: how far the points of a hit area's star reach from its middle, in CSS pixels. */
+const HINT_STAR_RADIUS = 7;
+/** Hint mode: where a star tries other spots in its area, the area is split this many times each way. */
+const HINT_GRID = 8;
 /** Outline colors: hit areas from the model file, the user's own, and one being drawn. */
 const MODEL_AREA_COLOR = 0x4aa3ff;
 const CUSTOM_AREA_COLOR = 0xffa040;
@@ -177,6 +181,10 @@ interface LoadedEntry {
   flash: { name: string; until: number } | null;
   /** When the outlined areas' centers were last written to the canvas (data-live2d-areas). */
   areasNotedAt: number;
+  /** Hint stars on the hit areas, a child of the model; null until first shown. */
+  hints: any | null;
+  /** When the hinted areas' centers were last written to the canvas (data-live2d-hints). */
+  hintsNotedAt: number;
 }
 
 /** A hit area under a point: its name, what a tap on it plays, and its size (to prefer the smallest). */
@@ -756,6 +764,8 @@ export class Stage {
       areaFrames: null,
       flash: null,
       areasNotedAt: 0,
+      hints: null,
+      hintsNotedAt: 0,
     };
     entry.analysis = this.readPoses(entry, bundle, json, description);
     // Switched parameters (hit area "Switches") hold over whatever the motions set.
@@ -763,7 +773,10 @@ export class Stage {
     entry.canvas.dataset.live2dSwitches = JSON.stringify(modelSettings.switch_values ?? {});
     // Owned by the stage from here on, so teardown frees it.
     this.loaded.push(entry);
-    app.ticker.add(() => this.drawAreaFrames(entry));
+    app.ticker.add(() => {
+      this.drawAreaFrames(entry);
+      this.drawHints(entry);
+    });
     this.sortEntries();
 
     this.applyCursorParams(entry, modelSettings);
@@ -836,7 +849,11 @@ export class Stage {
       model.scale.set((box * 0.96) / Math.max(w, h));
       model.x = box / 2;
       model.y = box / 2;
-      const frames = [...entry.frames, ...(entry.areaFrames ? [entry.areaFrames.container] : [])].map(
+      const frames = [
+        ...entry.frames,
+        ...(entry.areaFrames ? [entry.areaFrames.container] : []),
+        ...(entry.hints ? [entry.hints] : []),
+      ].map(
         (frame) => [frame, frame.visible] as const,
       );
       for (const [frame] of frames) frame.visible = false;
@@ -1031,12 +1048,27 @@ export class Stage {
     entry.canvas.dataset.live2dPose = entry.pose ?? '';
   }
 
-  /** Back to the model's own idle pose, if a tap left it in another. */
-  resetPose(characterId: string): void {
-    const entry = this.entryFor(characterId);
-    if (!entry || entry.pose === null) return;
-    entry.pose = null;
-    entry.canvas.dataset.live2dPose = '';
+  /**
+   * Back to the model's own idle animation, and with it the hit areas of its
+   * first pose: whatever is playing stops (a tap's motion too) and the idle
+   * motion starts over. Switched parts stay as they are. Without a character,
+   * every model on stage. False when there's no such model on stage.
+   */
+  resetPose(characterId?: string): boolean {
+    const entries = characterId === undefined ? [...this.loaded] : [this.entryFor(characterId)].filter((entry) => !!entry);
+    for (const entry of entries) {
+      entry.pose = null;
+      entry.lastMotion = null;
+      entry.canvas.dataset.live2dPose = '';
+      try {
+        // Put the idle loop back first, so what starts once the motions stop is the model's own idle.
+        this.loopDefault(entry);
+        entry.model.internalModel.motionManager.stopAllMotions();
+      } catch {
+        /* model destroyed or mid-reload */
+      }
+    }
+    return entries.length > 0;
   }
 
   getDescription(characterId: string): ModelDescription | null {
@@ -1807,6 +1839,112 @@ export class Stage {
         frames.container.removeChild(label);
         label.destroy();
         frames.labels.delete(name);
+      }
+    } catch {
+      /* model destroyed or mid-reload */
+    }
+  }
+
+  /**
+   * Hint mode (Global > Show hit area hints): a small star at the middle of
+   * each hit area that does something when tapped, as the model is posed now
+   * (the same areas a tap would find). It keeps the same size on screen and
+   * stays upright whatever the model's zoom and rotation.
+   */
+  private drawHints(entry: LoadedEntry): void {
+    const PIXI = window.PIXI;
+    if (!PIXI || !this.loaded.includes(entry)) return;
+    const settings = this.storedSettings(entry);
+    if (!settings || !this.deps.getSettings().global.showHitAreaHints) {
+      if (entry.hints) entry.hints.visible = false;
+      if (entry.canvas.dataset.live2dHints !== undefined) delete entry.canvas.dataset.live2dHints;
+      return;
+    }
+    try {
+      if (!entry.hints) {
+        entry.hints = new PIXI.Graphics();
+        entry.model.addChild(entry.hints);
+      }
+      const graphics = entry.hints;
+      // Above the outlines, if those are shown too.
+      if (entry.model.children[entry.model.children.length - 1] !== graphics) entry.model.addChild(graphics);
+      graphics.visible = true;
+      graphics.clear();
+      const transform = entry.model.worldTransform;
+      const pixel = 1 / (Math.hypot(transform.a, transform.b) || 1);
+      // Undo the model's rotation (and a mirrored model's flip) so the star points up on screen.
+      const angle = Math.atan2(transform.b, transform.a);
+      const flip = transform.a * transform.d - transform.b * transform.c < 0 ? -1 : 1;
+      const now = performance.now();
+      // A slow, faint twinkle: easy to spot, never in the way.
+      const alpha = 0.72 + 0.2 * Math.sin(now / 450);
+      const centers: Record<string, [number, number]> | null = now - entry.hintsNotedAt > 500 ? {} : null;
+      // The areas a tap can hit right now (the same as hitAreasAt).
+      const areas: Array<{ name: string; rect: LocalRect }> = [];
+      const consider = (name: string, rect: LocalRect | null) => {
+        const mapping = settings.hit_areas?.[name];
+        if (rect && mapping && !isEmptyMapping(mapping)) areas.push({ name, rect });
+      };
+      for (const area of settings.custom_hit_areas ?? []) consider(area.name, this.customAreaRect(entry, area));
+      for (const def of entry.hitAreaDefs) {
+        // Areas found among the art meshes count only while they're on the canvas: each pose shows its own.
+        if (def.detected && !drawableShown(entry.model, def.drawableId)) continue;
+        consider(def.name, this.modelAreaRect(entry, def));
+      }
+      const inside = (rect: LocalRect, x: number, y: number) =>
+        x >= rect.x && y >= rect.y && x <= rect.x + rect.width && y <= rect.y + rect.height;
+      for (const { name, rect } of areas) {
+        // Where the overlapping areas leave a tap to this one: a tap goes to the smallest area under it, so
+        // if a smaller one covers the middle, use the point nearest the middle that none covers.
+        const size = rect.width * rect.height;
+        const smaller = areas.filter((other) => other.rect.width * other.rect.height < size);
+        const free = (x: number, y: number) => !smaller.some((other) => inside(other.rect, x, y));
+        let cx = rect.x + rect.width / 2;
+        let cy = rect.y + rect.height / 2;
+        if (!free(cx, cy)) {
+          let best: [number, number] | null = null;
+          let bestDistance = Infinity;
+          for (let i = 1; i < HINT_GRID; i++) {
+            for (let j = 1; j < HINT_GRID; j++) {
+              const x = rect.x + (rect.width * i) / HINT_GRID;
+              const y = rect.y + (rect.height * j) / HINT_GRID;
+              const distance = Math.hypot(x - cx, y - cy);
+              if (distance < bestDistance && free(x, y)) {
+                best = [x, y];
+                bestDistance = distance;
+              }
+            }
+          }
+          // Covered all over: no tap reaches it, so no star.
+          if (!best) continue;
+          [cx, cy] = best;
+        }
+        if (centers) {
+          const point = entry.model.toGlobal(new PIXI.Point(cx, cy));
+          centers[name] = [Math.round(point.x), Math.round(point.y)];
+        }
+        const points = (outer: number, inner: number) => {
+          const list: number[] = [];
+          for (let i = 0; i < 8; i++) {
+            const radius = (i % 2 === 0 ? outer : inner) * pixel;
+            const theta = flip * (i * (Math.PI / 4) - Math.PI / 2 - angle);
+            list.push(cx + Math.cos(theta) * radius, cy + Math.sin(theta) * radius);
+          }
+          return list;
+        };
+        // A soft dark rim, so the star shows on light hair and skin too.
+        graphics.lineStyle(0);
+        graphics.beginFill(0x000000, 0.28 * alpha);
+        graphics.drawPolygon(points(HINT_STAR_RADIUS + 2, HINT_STAR_RADIUS * 0.3 + 1.6));
+        graphics.endFill();
+        graphics.beginFill(0xffffff, alpha);
+        graphics.drawPolygon(points(HINT_STAR_RADIUS, HINT_STAR_RADIUS * 0.3));
+        graphics.endFill();
+      }
+      if (centers) {
+        entry.hintsNotedAt = now;
+        // For tests and debugging: where each hint star is on the canvas (CSS px), twice a second.
+        entry.canvas.dataset.live2dHints = JSON.stringify(centers);
       }
     } catch {
       /* model destroyed or mid-reload */

@@ -12,6 +12,7 @@ import {
   CLASSIFY_EXPRESSIONS,
   CURSOR_PARAM_IDS,
   defaultModelSettings,
+  type HitAreaSort,
   type LibrarySort,
   type CustomHitArea,
   type LibraryView,
@@ -142,6 +143,159 @@ function select(
   if (node.value !== value) node.selectedIndex = 0;
   node.addEventListener('change', () => onChange(node.value));
   return node;
+}
+
+type ChoiceOption = { value: string; label: string; group?: string };
+
+/** The one open searchable dropdown's list, and how to close it. */
+let openChoices: { pop: HTMLElement; close: () => void } | null = null;
+
+/**
+ * A dropdown with a search field, for long lists (motions, parameters): a
+ * button that looks like a select and opens a list that typing narrows down.
+ * Options keep their order; those with a `group` go under its heading. Built
+ * here rather than with Lumiverse's own dropdown because a model's settings
+ * can hold a hundred of them. The button carries the chosen value as
+ * `data-value` (and `.value`), and the list's rows are `[role="option"]`
+ * with `data-value`, which is how e2e drives it.
+ */
+function searchSelect(options: ChoiceOption[], value: string, onChange: (value: string) => void): HTMLButtonElement {
+  const trigger = el('button', 'l2d-select l2d-sselect');
+  trigger.type = 'button';
+  trigger.setAttribute('aria-haspopup', 'listbox');
+  trigger.setAttribute('aria-expanded', 'false');
+  let current = options.find((option) => option.value === value) ?? options[0];
+  const show = () => {
+    trigger.textContent = current?.label ?? '';
+    trigger.dataset.value = current?.value ?? '';
+  };
+  show();
+  Object.defineProperty(trigger, 'value', { get: () => current?.value ?? '' });
+
+  const open = () => {
+    openChoices?.close();
+    const pop = el('div', 'l2d-sselect-pop');
+    const search = el('input', 'l2d-input l2d-sselect-search') as HTMLInputElement;
+    search.type = 'search';
+    search.placeholder = 'Search…';
+    search.setAttribute('aria-label', `Search ${trigger.getAttribute('aria-label') ?? 'options'}`);
+    const list = el('div', 'l2d-sselect-list');
+    list.setAttribute('role', 'listbox');
+    pop.append(search, list);
+    let rows: HTMLElement[] = [];
+    let active = -1;
+    const highlight = (index: number) => {
+      rows[active]?.classList.remove('l2d-sselect-active');
+      active = Math.max(0, Math.min(rows.length - 1, index));
+      const row = rows[active];
+      if (!row) return;
+      row.classList.add('l2d-sselect-active');
+      row.scrollIntoView({ block: 'nearest' });
+    };
+    const fill = () => {
+      const words = search.value.toLowerCase().split(/\s+/).filter(Boolean);
+      list.replaceChildren();
+      rows = [];
+      let group: string | undefined;
+      for (const option of options) {
+        const text = `${option.label} ${option.group ?? ''}`.toLowerCase();
+        if (!words.every((word) => text.includes(word))) continue;
+        if (option.group && option.group !== group) list.appendChild(el('div', 'l2d-sselect-group', option.group));
+        group = option.group;
+        const row = el('div', 'l2d-sselect-option', option.label);
+        row.setAttribute('role', 'option');
+        row.dataset.value = option.value;
+        row.setAttribute('aria-selected', String(option.value === current?.value));
+        row.addEventListener('mousedown', (event) => event.preventDefault());
+        row.addEventListener('click', () => choose(option));
+        row.addEventListener('mousemove', () => {
+          const index = rows.indexOf(row);
+          if (index !== active) highlight(index);
+        });
+        rows.push(row);
+        list.appendChild(row);
+      }
+      if (rows.length === 0) list.appendChild(el('div', 'l2d-sselect-empty', 'No matches'));
+      active = -1;
+      const selected = rows.findIndex((row) => row.dataset.value === current?.value);
+      highlight(words.length === 0 && selected >= 0 ? selected : 0);
+    };
+    const place = () => {
+      const rect = trigger.getBoundingClientRect();
+      const width = Math.max(rect.width, 220);
+      const left = Math.max(8, Math.min(rect.left, window.innerWidth - width - 8));
+      const below = window.innerHeight - rect.bottom - 8;
+      const height = Math.min(360, Math.max(below, rect.top - 8));
+      pop.style.left = `${left}px`;
+      pop.style.width = `${width}px`;
+      pop.style.maxHeight = `${height}px`;
+      if (below >= Math.min(360, rect.top - 8) || below >= 240) {
+        pop.style.top = `${rect.bottom + 4}px`;
+        pop.style.bottom = '';
+      } else {
+        pop.style.top = '';
+        pop.style.bottom = `${window.innerHeight - rect.top + 4}px`;
+      }
+    };
+    const onOutside = (event: Event) => {
+      const target = event.target as Node | null;
+      if (target && !pop.contains(target) && !trigger.contains(target)) close();
+    };
+    const onScroll = (event: Event) => {
+      if (!pop.contains(event.target as Node)) close();
+    };
+    const close = (refocus = false) => {
+      if (openChoices?.pop !== pop) return;
+      openChoices = null;
+      pop.remove();
+      trigger.setAttribute('aria-expanded', 'false');
+      document.removeEventListener('pointerdown', onOutside, true);
+      window.removeEventListener('scroll', onScroll, true);
+      window.removeEventListener('resize', onResize);
+      if (refocus) trigger.focus();
+    };
+    const onResize = () => close();
+    const choose = (option: ChoiceOption) => {
+      close(true);
+      if (option.value === current?.value) return;
+      current = option;
+      show();
+      onChange(option.value);
+    };
+    search.addEventListener('input', fill);
+    search.addEventListener('keydown', (event) => {
+      if (event.key === 'ArrowDown') highlight(active + 1);
+      else if (event.key === 'ArrowUp') highlight(active - 1);
+      else if (event.key === 'PageDown') highlight(active + 8);
+      else if (event.key === 'PageUp') highlight(active - 8);
+      else if (event.key === 'Enter') {
+        const value = rows[active]?.dataset.value;
+        const option = options.find((each) => each.value === value);
+        if (option) choose(option);
+      } else if (event.key === 'Escape' || event.key === 'Tab') close(event.key === 'Escape');
+      else return;
+      event.preventDefault();
+      // Keep Escape from closing the drawer too.
+      event.stopPropagation();
+    });
+    document.body.appendChild(pop);
+    openChoices = { pop, close: () => close() };
+    trigger.setAttribute('aria-expanded', 'true');
+    place();
+    fill();
+    search.focus({ preventScroll: true });
+    document.addEventListener('pointerdown', onOutside, true);
+    window.addEventListener('scroll', onScroll, true);
+    window.addEventListener('resize', onResize);
+  };
+  trigger.addEventListener('click', () => (openChoices?.pop && trigger.getAttribute('aria-expanded') === 'true' ? openChoices.close() : open()));
+  trigger.addEventListener('keydown', (event) => {
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      open();
+    }
+  });
+  return trigger;
 }
 
 interface SliderOptions {
@@ -277,7 +431,8 @@ function field(label: string, ...controls: HTMLElement[]): HTMLDivElement {
   wrap.appendChild(el('span', 'l2d-label', label));
   const box = el('div', 'l2d-field-control');
   for (const control of controls) {
-    if ((control instanceof HTMLSelectElement || control instanceof HTMLInputElement) && !control.hasAttribute('aria-label')) {
+    const labelled = control instanceof HTMLSelectElement || control instanceof HTMLInputElement || control.classList.contains('l2d-sselect');
+    if (labelled && !control.hasAttribute('aria-label')) {
       control.setAttribute('aria-label', label);
     }
     box.appendChild(control);
@@ -320,6 +475,8 @@ const SORT_OPTIONS: Array<{ value: LibrarySort; label: string }> = [
 
 /** Dropdowns show their search field once they have more options than this. */
 const SEARCH_THRESHOLD = 6;
+/** Hit areas get Search and Sort from this many on. */
+const HIT_AREA_TOOLS_FROM = 4;
 
 const byName = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
 
@@ -402,7 +559,7 @@ function poseOptions(description: ModelDescription): Array<{ value: string; labe
 /** "Switches" choices: none, parameters that look like switches (Touch…), then every other parameter. */
 function switchOptions(description: ModelDescription): Array<{ value: string; label: string; group?: string }> {
   const options: Array<{ value: string; label: string; group?: string }> = [{ value: 'none', label: 'No switch' }];
-  const ids = description.parameterIds;
+  const ids = [...description.parameterIds].sort((a, b) => byName.compare(a, b));
   const likely = ids.filter((id) => /^(touch|hit)/i.test(id));
   for (const id of likely) options.push({ value: id, label: `Switch: ${id}`, group: 'Switches' });
   for (const id of ids) {
@@ -413,7 +570,9 @@ function switchOptions(description: ModelDescription): Array<{ value: string; la
 
 function motionOptions(description: ModelDescription | null): Array<{ value: string; label: string }> {
   const options = [{ value: 'none', label: 'None' }];
-  for (const [group, files] of Object.entries(description?.motions ?? {})) {
+  // In natural order (idle2 before idle13), whatever order the model file lists them in.
+  const groups = Object.entries(description?.motions ?? {}).sort(([a], [b]) => byName.compare(a, b));
+  for (const [group, files] of groups) {
     if (files.length === 1) {
       options.push({ value: `${group}_id=random`, label: group });
     } else {
@@ -438,6 +597,7 @@ function emotionMotionOptions(
   const areas = [...(description?.hitAreas ?? []), ...modelSettings.custom_hit_areas.map((area) => area.name)];
   const taps = [...new Set(areas)]
     .filter(Boolean)
+    .sort((a, b) => byName.compare(a, b))
     .map((area) => ({ value: tapMotion(area), label: `Tap ${area}`, group: 'Taps (as set in Hit areas)' }));
   taps.push({ value: tapMotion(''), label: 'Tap the model (On click)', group: 'Taps (as set in Hit areas)' });
   return [none!, ...motions.map((option) => ({ ...option, group: 'Motions' })), ...taps];
@@ -446,7 +606,7 @@ function emotionMotionOptions(
 function parameterOptions(description: ModelDescription | null): Array<{ value: string; label: string }> {
   return [
     { value: 'none', label: 'Select parameter id' },
-    ...(description?.parameterIds ?? []).map((id) => ({ value: id, label: id })),
+    ...[...(description?.parameterIds ?? [])].sort((a, b) => byName.compare(a, b)).map((id) => ({ value: id, label: id })),
   ];
 }
 
@@ -455,6 +615,8 @@ function parameterOptions(description: ModelDescription | null): Array<{ value: 
 export class SettingsUI {
   private root: HTMLElement | null = null;
   private selectedCharacterId: string | null = null;
+  /** What's typed in the hit areas' search, kept across re-renders. */
+  private hitAreaQuery = '';
   /** The chat's character when the tab last rendered; the selection follows it across chat switches. */
   private lastActiveCharacterId: string | null = null;
   /** Refreshes the layout sliders from the stored settings (after a drag on the stage). */
@@ -471,6 +633,13 @@ export class SettingsUI {
   private pendingMounts: Array<() => void> = [];
 
   constructor(private controller: UIController) {}
+
+  /** Show a Global checkbox's new value after it was changed elsewhere (the chat menu bar). */
+  syncCheckbox(setting: string, checked: boolean): void {
+    for (const input of this.root?.querySelectorAll<HTMLInputElement>(`input[data-l2d-setting="${setting}"]`) ?? []) {
+      input.checked = checked;
+    }
+  }
 
   mount(root: HTMLElement): void {
     this.root = root;
@@ -491,6 +660,7 @@ export class SettingsUI {
   render(): void {
     const root = this.root;
     if (!root) return;
+    openChoices?.close();
     for (const handle of this.mounted.splice(0)) {
       try {
         handle.destroy();
@@ -582,6 +752,47 @@ export class SettingsUI {
         controller.usingOverlay()
           ? null
           : note('Overlay permission not granted — the avatar renders in the preview box below.'),
+        (() => {
+          const hints = checkbox(
+            'Show hit area hints',
+            globals.showHitAreaHints,
+            (value) => {
+              globals.showHitAreaHints = value;
+              controller.saveNow();
+              controller.syncChatBarButton();
+            },
+            'A small star marks the middle of each hit area that does something when tapped, without outlining it. ' +
+              'The ✦ button in the chat menu bar turns this on and off.',
+          );
+          hints.querySelector('input')!.dataset.l2dSetting = 'showHitAreaHints';
+          return hints;
+        })(),
+        el('div', 'l2d-anim-title', 'Buttons in the chat menu bar'),
+        checkbox('Reload the models', globals.showReloadButton, (value) => {
+          globals.showReloadButton = value;
+          controller.saveDebounced();
+          controller.syncChatBarButton();
+        }),
+        checkbox(
+          'Back to the first pose',
+          globals.showResetPoseButton,
+          (value) => {
+            globals.showResetPoseButton = value;
+            controller.saveDebounced();
+            controller.syncChatBarButton();
+          },
+          'Same as Model settings → Hit areas → Back to the first pose, for every model in the chat.',
+        ),
+        checkbox('Hit area hints on and off', globals.showHintsButton, (value) => {
+          globals.showHintsButton = value;
+          controller.saveDebounced();
+          controller.syncChatBarButton();
+        }),
+        help(
+          'These sit after Lumiverse’s own icons, above the message input, and are also under Extras (…). ' +
+            'To put them in your own order, enable the Lumiverse Suite extension and add them with Customize composer ' +
+            '(the gear at the end of the row); one you add there takes the place of the button here.',
+        ),
         checkbox(
           'Show help text',
           globals.showHelp,
@@ -611,16 +822,6 @@ export class SettingsUI {
           controller.saveDebounced();
           controller.stage.setShowFrames(value);
         }),
-        checkbox(
-          'Reload button in the chat menu bar',
-          globals.showReloadButton,
-          (value) => {
-            globals.showReloadButton = value;
-            controller.saveDebounced();
-            controller.syncChatBarButton();
-          },
-          'Adds a button that reloads the Live2D models next to the chat’s other icons, above the message input.',
-        ),
         row(button('Reload Live2D', () => controller.reloadStage())),
       ]),
     );
@@ -1242,7 +1443,7 @@ export class SettingsUI {
           mark();
         });
         expression.setAttribute('aria-label', `Expression for ${label}`);
-        const motion = select(emotionMotionOptions(description, modelSettings), mapping.motion, (value) => {
+        const motion = searchSelect(emotionMotionOptions(description, modelSettings), mapping.motion, (value) => {
           mapping.motion = value;
           changed();
           mark();
@@ -1364,6 +1565,22 @@ export class SettingsUI {
     const custom = modelSettings.custom_hit_areas;
     const taken = (name: string) => modelAreas.includes(name) || custom.some((area) => area.name === name);
 
+    // Order of the cards (Sort), in natural order by name (TouchIdle2 before TouchIdle13) unless asked otherwise.
+    const globals = controller.getSettings().global;
+    const poses = description.analysis?.poses ?? [];
+    const sort = globals.hitAreaSort === 'pose' && poses.length < 2 ? 'name' : (globals.hitAreaSort ?? 'name');
+    const poseRank = (name: string) => {
+      const shownIn = description.analysis?.areaPoses[name] ?? [];
+      const ranks = shownIn.map((pose) => poses.indexOf(pose)).filter((rank) => rank >= 0);
+      return ranks.length > 0 ? Math.min(...ranks) : poses.length;
+    };
+    function sortAreas<T>(items: T[], nameOf: (item: T) => string = (item) => String(item)): T[] {
+      if (sort === 'model') return items;
+      return [...items].sort(
+        (a, b) => (sort === 'pose' ? poseRank(nameOf(a)) - poseRank(nameOf(b)) : 0) || byName.compare(nameOf(a), nameOf(b)),
+      );
+    }
+
     host.appendChild(
       checkbox('Show hit areas on the model', modelSettings.show_hit_areas, (value) => {
         modelSettings.show_hit_areas = value;
@@ -1396,25 +1613,26 @@ export class SettingsUI {
       });
       expression.title = 'Expression';
       expression.setAttribute('aria-label', `Expression for ${area}`);
-      const motion = select(motionOptions(description), mapping.motion, (value) => {
+      const motion = searchSelect(motionOptions(description), mapping.motion, (value) => {
         mapping.motion = value;
         controller.saveDebounced();
       });
       motion.title = 'Motion';
       motion.setAttribute('aria-label', `Motion for ${area}`);
-      const pose = select(poseOptions(description), mapping.pose ?? 'none', (value) => {
+      const pose = searchSelect(poseOptions(description), mapping.pose ?? 'none', (value) => {
         mapping.pose = value;
         controller.saveDebounced();
       });
       pose.title = 'Then stay in: the idle motion the model keeps playing once the tap’s motion is done (a pose)';
       pose.setAttribute('aria-label', `Then stay in for ${area}`);
-      const param = select(switchOptions(description), mapping.param ?? 'none', (value) => {
+      const param = searchSelect(switchOptions(description), mapping.param ?? 'none', (value) => {
         mapping.param = value;
         controller.saveDebounced();
       });
       param.title = 'Switch: a parameter each tap steps to its next value, such as a hairstyle or outfit';
       param.setAttribute('aria-label', `Switch for ${area}`);
       const wrap = el('div', 'l2d-mapping');
+      wrap.dataset.area = area;
       const top = el('div', 'l2d-mapping-top');
       top.append(name, iconButton('▶', `Play ${area}`, () => play(mapping)), ...actions);
       const shownIn = description.analysis?.areaPoses[area];
@@ -1496,7 +1714,7 @@ export class SettingsUI {
         row.append(back, unswitch);
         host.appendChild(row);
       }
-      for (const area of modelAreas) {
+      for (const area of sortAreas(modelAreas)) {
         host.appendChild(card(el('span', 'l2d-mapping-name', area), area, []));
       }
     } else {
@@ -1504,7 +1722,7 @@ export class SettingsUI {
     }
 
     if (custom.length > 0) host.appendChild(el('div', 'l2d-anim-title', 'Drawn on the model'));
-    for (const area of custom) {
+    for (const area of sortAreas(custom, (each) => each.name)) {
       const name = el('input', 'l2d-input l2d-area-name') as HTMLInputElement;
       name.type = 'text';
       name.value = area.name;
@@ -1546,6 +1764,59 @@ export class SettingsUI {
       });
       remove.classList.add('l2d-btn-danger');
       host.appendChild(card(name, area.name, [redraw, remove]));
+    }
+
+    // Search and Sort, above the first card, once there are enough areas to look through.
+    const cards = [...host.querySelectorAll<HTMLElement>(':scope > .l2d-mapping')];
+    if (cards.length >= HIT_AREA_TOOLS_FROM) {
+      const search = el('input', 'l2d-input l2d-area-search') as HTMLInputElement;
+      search.type = 'search';
+      search.placeholder = 'Search…';
+      search.setAttribute('aria-label', 'Search hit areas');
+      search.value = this.hitAreaQuery;
+      const none = note('No hit areas match.');
+      none.classList.add('l2d-area-none');
+      const filter = () => {
+        this.hitAreaQuery = search.value;
+        const words = search.value.toLowerCase().split(/\s+/).filter(Boolean);
+        let shown = 0;
+        for (const node of cards) {
+          const match = words.every((word) => (node.dataset.area ?? '').toLowerCase().includes(word));
+          node.hidden = !match;
+          if (match) shown++;
+        }
+        // A heading with no cards left under it goes too.
+        for (const title of host.querySelectorAll<HTMLElement>(':scope > .l2d-anim-title')) {
+          let next = title.nextElementSibling;
+          while (next && !next.classList.contains('l2d-mapping') && !next.classList.contains('l2d-anim-title')) next = next.nextElementSibling;
+          if (next?.classList.contains('l2d-mapping')) {
+            let any = false;
+            for (let node: Element | null = next; node && !node.classList.contains('l2d-anim-title'); node = node.nextElementSibling) {
+              if (node.classList.contains('l2d-mapping') && !(node as HTMLElement).hidden) any = true;
+            }
+            title.hidden = !any && words.length > 0;
+          }
+        }
+        none.hidden = shown > 0;
+      };
+      search.addEventListener('input', filter);
+      const sortOptions = [
+        { value: 'name', label: 'Sort: name' },
+        ...(poses.length > 1 ? [{ value: 'pose', label: 'Sort: pose' }] : []),
+        { value: 'model', label: 'Sort: model’s order' },
+      ];
+      const sorter = select(sortOptions, sort, (value) => {
+        globals.hitAreaSort = value as HitAreaSort;
+        controller.saveDebounced();
+        rerender();
+      });
+      sorter.setAttribute('aria-label', 'Sort hit areas');
+      sorter.title = poses.length > 1 ? 'Pose: the first pose’s areas first, then each other pose’s' : 'Order of the hit areas';
+      const tools = el('div', 'l2d-row l2d-area-tools');
+      tools.append(search, sorter);
+      cards[0]!.before(tools);
+      tools.after(none);
+      filter();
     }
 
     const newName = el('input', 'l2d-input l2d-area-name') as HTMLInputElement;
@@ -1624,7 +1895,7 @@ export class SettingsUI {
     wrap.appendChild(
       field(
         'Motion',
-        select(motionOptions(description), mapping.motion, (value) => {
+        searchSelect(motionOptions(description), mapping.motion, (value) => {
           mapping.motion = value;
           controller.saveDebounced();
         }),
@@ -1665,6 +1936,19 @@ export const UI_CSS = `
 .l2d-hint { color: var(--lumiverse-text-dim); font-size: 12px; line-height: 1.4; }
 .l2d-hide-help .l2d-help, .l2d-hide-help .l2d-hint { display: none; }
 .l2d-select { max-width: 100%; min-width: 0; padding: 4px 6px; border-radius: var(--lumiverse-radius); border: 1px solid var(--lumiverse-border); background: var(--lumiverse-fill); color: var(--lumiverse-text); font: inherit; text-overflow: ellipsis; }
+.l2d-sselect { display: block; text-align: left; white-space: nowrap; overflow: hidden; cursor: pointer; padding-right: 24px; background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23999' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E"); background-repeat: no-repeat; background-position: right 6px center; background-size: 14px; }
+.l2d-sselect-pop { position: fixed; z-index: 100000; display: flex; flex-direction: column; gap: 6px; padding: 6px; border-radius: var(--lumiverse-radius, 8px); border: 1px solid var(--lumiverse-border, rgba(255, 255, 255, 0.12)); background: var(--lumiverse-bg-elevated, var(--lumiverse-bg, #1c1b22)); color: var(--lumiverse-text, #eee); box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45); font: inherit; font-size: 13px; }
+.l2d-sselect-search { flex: none; min-width: 0; width: 100%; box-sizing: border-box; }
+.l2d-sselect-list { overflow-y: auto; min-height: 0; overscroll-behavior: contain; }
+.l2d-sselect-group { padding: 6px 8px 2px; font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--lumiverse-text-dim, #999); }
+.l2d-sselect-option { padding: 5px 8px; border-radius: calc(var(--lumiverse-radius, 8px) - 2px); cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.l2d-sselect-option[aria-selected="true"] { color: var(--lumiverse-primary, var(--lumiverse-accent, #8c82ff)); }
+.l2d-sselect-active { background: var(--lumiverse-fill, rgba(255, 255, 255, 0.08)); }
+.l2d-area-tools { margin: 10px 0 4px; flex-wrap: nowrap; }
+.l2d-mapping[hidden], .l2d-anim-title[hidden], .l2d-area-none[hidden] { display: none !important; }
+.l2d-area-tools > .l2d-input { min-width: 0; }
+.l2d-area-tools > .l2d-select { flex: none; }
+.l2d-sselect-empty { padding: 6px 8px; color: var(--lumiverse-text-dim, #999); }
 .l2d-input { flex: 1; min-width: 120px; padding: 4px 8px; border-radius: var(--lumiverse-radius); border: 1px solid var(--lumiverse-border); background: var(--lumiverse-fill); color: var(--lumiverse-text); font: inherit; }
 .l2d-slider { margin: 6px 0 2px; }
 .l2d-slider-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; color: var(--lumiverse-text-muted); min-height: 28px; }

@@ -461,9 +461,13 @@ function defaultGlobalSettings() {
     showFrames: false,
     expressionSource: "llm",
     librarySort: "name",
+    hitAreaSort: "name",
     libraryView: "tiles",
     showHelp: true,
-    showReloadButton: true
+    showReloadButton: true,
+    showResetPoseButton: true,
+    showHintsButton: true,
+    showHitAreaHints: false
   };
 }
 function defaultSettings() {
